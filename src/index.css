@@ -1,0 +1,67 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+  background: #f4f4f4;
+}
+
+.container {
+  max-width: 1000px;
+  margin: 40px auto;
+  padding: 20px;
+}
+
+h1 {
+  margin-bottom: 20px;
+}
+
+button {
+  padding: 12px 20px;
+  margin: 5px;
+  cursor: pointer;
+  border: none;
+  border-radius: 6px;
+  background: #1976d2;
+  color: white;
+  font-size: 14px;
+}
+
+button:hover {
+  opacity: 0.9;
+}
+
+.status {
+  margin-top: 20px;
+  padding: 15px;
+  background: white;
+  border-radius: 8px;
+}
+
+.changes {
+  margin-top: 30px;
+}
+
+.change-card {
+  background: white;
+  margin-bottom: 20px;
+  padding: 16px;
+  border-radius: 8px;
+  border-left: 5px solid #1976d2;
+}
+
+.timestamp {
+  font-weight: bold;
+  margin-bottom: 10px;
+}
+
+ul {
+  margin-top: 8px;
+  padding-left: 20px;
+}
+
+li {
+  word-break: break-word;
+}
