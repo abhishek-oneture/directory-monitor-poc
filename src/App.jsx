@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { pickDirectory } from "./fileSystem";
 import { startMonitoring } from "./monitor";
 
@@ -15,8 +15,13 @@ function App() {
   const [isUploading, setIsUploading] =
     useState(false);
 
+  const [isAutomaticUpload, setIsAutomaticUpload] =
+    useState(false);
+
   const [stopMonitoringFn, setStopMonitoringFn] =
     useState(null);
+
+  const [retryCount, setRetryCount] = useState(new Map());
 
   const handleSelectFolder = async () => {
     try {
@@ -60,7 +65,88 @@ function App() {
     }
 
     setIsMonitoring(false);
+    setIsAutomaticUpload(false);
   };
+
+  // Auto-upload effect
+  useEffect(() => {
+    const uploadFiles = async () => {
+      if (pendingFiles.length === 0) {
+        return;
+      }
+
+      setIsUploading(true);
+
+      let successCount = 0;
+      let failedFiles = [];
+      let permanentlyFailedFiles = [];
+      const MAX_RETRIES = 5;
+      const newRetryCount = new Map(retryCount);
+
+      // Upload files sequentially
+      for (const file of pendingFiles) {
+        const fileRetries = newRetryCount.get(file.path) || 0;
+
+        // Skip if max retries exceeded
+        if (fileRetries >= MAX_RETRIES) {
+          permanentlyFailedFiles.push(file);
+          newRetryCount.delete(file.path);
+          // Remove from pending
+          setPendingFiles((prev) =>
+            prev.filter((f) => f.path !== file.path)
+          );
+          continue;
+        }
+
+        try {
+          await new Promise((resolve) =>
+            setTimeout(resolve, 1000)
+          );
+
+          // Simulate upload - replace with actual API call
+          successCount++;
+
+          // Remove successfully uploaded file
+          setPendingFiles((prev) =>
+            prev.filter((f) => f.path !== file.path)
+          );
+
+          // Clear retry count on success
+          newRetryCount.delete(file.path);
+        } catch (error) {
+          console.error(`Failed to upload ${file.path}:`, error);
+          failedFiles.push(file);
+
+          // Increment retry count
+          newRetryCount.set(file.path, fileRetries + 1);
+        }
+      }
+
+      setRetryCount(newRetryCount);
+
+      if (successCount > 0) {
+        alert(`${successCount} file(s) uploaded successfully.`);
+      }
+
+      if (failedFiles.length > 0) {
+        alert(
+          `${failedFiles.length} file(s) failed to upload. Will retry next time.`
+        );
+      }
+
+      if (permanentlyFailedFiles.length > 0) {
+        alert(
+          `${permanentlyFailedFiles.length} file(s) exceeded max retry limit (5) and were removed:\n${permanentlyFailedFiles.map((f) => f.path).join("\n")}`
+        );
+      }
+
+      setIsUploading(false);
+    };
+
+    if (isAutomaticUpload && pendingFiles.length > 0 && !isUploading) {
+      uploadFiles();
+    }
+  }, [isAutomaticUpload, pendingFiles, isUploading, retryCount]);
 
   const handleBulkUpload = async () => {
     if (pendingFiles.length === 0) {
@@ -69,22 +155,70 @@ function App() {
 
     setIsUploading(true);
 
-    try {
-      await new Promise((resolve) =>
-        setTimeout(resolve, 1000)
-      );
+    let successCount = 0;
+    let failedFiles = [];
+    let permanentlyFailedFiles = [];
+    const MAX_RETRIES = 5;
+    const newRetryCount = new Map(retryCount);
 
-      alert(
-        `${pendingFiles.length} file(s) uploaded successfully.`
-      );
+    // Upload files sequentially
+    for (const file of pendingFiles) {
+      const fileRetries = newRetryCount.get(file.path) || 0;
 
-      setPendingFiles([]);
-    } catch (error) {
-      console.error(error);
-      alert(error.message);
-    } finally {
-      setIsUploading(false);
+      // Skip if max retries exceeded
+      if (fileRetries >= MAX_RETRIES) {
+        permanentlyFailedFiles.push(file);
+        newRetryCount.delete(file.path);
+        // Remove from pending
+        setPendingFiles((prev) =>
+          prev.filter((f) => f.path !== file.path)
+        );
+        continue;
+      }
+
+      try {
+        await new Promise((resolve) =>
+          setTimeout(resolve, 1000)
+        );
+
+        // Simulate upload - replace with actual API call
+        successCount++;
+
+        // Remove successfully uploaded file
+        setPendingFiles((prev) =>
+          prev.filter((f) => f.path !== file.path)
+        );
+
+        // Clear retry count on success
+        newRetryCount.delete(file.path);
+      } catch (error) {
+        console.error(`Failed to upload ${file.path}:`, error);
+        failedFiles.push(file);
+
+        // Increment retry count
+        newRetryCount.set(file.path, fileRetries + 1);
+      }
     }
+
+    setRetryCount(newRetryCount);
+
+    if (successCount > 0) {
+      alert(`${successCount} file(s) uploaded successfully.`);
+    }
+
+    if (failedFiles.length > 0) {
+      alert(
+        `${failedFiles.length} file(s) failed to upload. Will retry next time.`
+      );
+    }
+
+    if (permanentlyFailedFiles.length > 0) {
+      alert(
+        `${permanentlyFailedFiles.length} file(s) exceeded max retry limit (5) and were removed:\n${permanentlyFailedFiles.map((f) => f.path).join("\n")}`
+      );
+    }
+
+    setIsUploading(false);
   };
 
   return (
@@ -108,12 +242,21 @@ function App() {
       <button
         onClick={handleBulkUpload}
         disabled={
-          pendingFiles.length === 0 || isUploading
+          !isMonitoring || pendingFiles.length === 0 || isUploading || isAutomaticUpload
         }
       >
         {isUploading
           ? "Uploading..."
           : `Batch Upload (${pendingFiles.length})`}
+      </button>
+
+      <button
+        onClick={() => setIsAutomaticUpload(!isAutomaticUpload)}
+        disabled={!isMonitoring}
+      >
+        {isAutomaticUpload
+          ? "Disable Auto Upload"
+          : "Enable Auto Upload"}
       </button>
 
       {folderName && (

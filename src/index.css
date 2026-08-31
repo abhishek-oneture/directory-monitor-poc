@@ -33,6 +33,12 @@ button:hover {
   opacity: 0.9;
 }
 
+button:disabled {
+  background: #ccc;
+  cursor: not-allowed;
+  opacity: 1;
+}
+
 .status {
   margin-top: 20px;
   padding: 15px;
