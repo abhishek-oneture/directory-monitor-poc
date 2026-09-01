@@ -7,15 +7,22 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
+import { WebSocketServer } from "ws";
+import { createServer } from "http";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+const httpServer = createServer(app);
+const wss = new WebSocketServer({ server: httpServer });
 const PORT = process.env.PORT || 3000;
 
 // DEFAULT C:\test_destination
 const DEFAULT_UPLOAD_DIR = "C:\\test_destination";
+
+// Default Downloads directory for auto-download
+const DEFAULT_DOWNLOAD_SOURCE_DIR = "C:\\Users\\Abhishek Gurav\\Downloads\\test_source";
 
 // --------------------
 // Middleware
@@ -104,6 +111,9 @@ app.post("/api/upload", upload.single("file"), async (req, res) => {
       message: "File uploaded successfully",
       fileId,
     });
+
+    // Broadcast to all connected clients whenever a file is uploaded
+    broadcastFileMetadata();
   } catch (error) {
     res.status(500).json({
       success: false,
@@ -153,8 +163,142 @@ app.get("/api/files", (req, res) => {
 });
 
 // --------------------
+// List Files from Downloads Directory (for auto-download)
+// --------------------
+app.get("/api/download-files", (req, res) => {
+  try {
+    if (!fs.existsSync(DEFAULT_DOWNLOAD_SOURCE_DIR)) {
+      return res.json([]);
+    }
+
+    const files = fs.readdirSync(DEFAULT_DOWNLOAD_SOURCE_DIR, { withFileTypes: true });
+    const fileList = files
+      .filter(file => file.isFile())
+      .map(file => {
+        const filePath = path.join(DEFAULT_DOWNLOAD_SOURCE_DIR, file.name);
+        const stat = fs.statSync(filePath);
+        
+        return {
+          name: file.name,
+          fileSize: stat.size,
+          lastModified: stat.mtime.getTime(),
+          downloadLink: `http://localhost:3000/api/download-from-disk/${encodeURIComponent(file.name)}`,
+        };
+      });
+
+    res.json(fileList);
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+});
+
+// --------------------
+// Download File from Disk (Downloads directory)
+// --------------------
+app.get("/api/download-from-disk/:fileName", async (req, res) => {
+  try {
+    const { fileName } = req.params;
+    const decodedFileName = decodeURIComponent(fileName);
+    
+    // Prevent directory traversal attacks
+    const safePath = path.join(DEFAULT_DOWNLOAD_SOURCE_DIR, decodedFileName);
+    const resolvedPath = path.resolve(safePath);
+    
+    if (!resolvedPath.startsWith(path.resolve(DEFAULT_DOWNLOAD_SOURCE_DIR))) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied",
+      });
+    }
+
+    if (!fs.existsSync(resolvedPath)) {
+      return res.status(404).json({
+        success: false,
+        message: "File not found",
+      });
+    }
+
+    const stat = fs.statSync(resolvedPath);
+
+    res.set({
+      "Content-Type": "application/octet-stream",
+      "Content-Disposition": `attachment; filename="${decodedFileName}"`,
+      "Content-Length": stat.size,
+    });
+
+    return res.sendFile(resolvedPath);
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+});
+
+// --------------------
 // Start Server
 // --------------------
-app.listen(PORT, () => {
+httpServer.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
+  console.log(`WebSocket server running on ws://localhost:${PORT}`);
 });
+
+// Track connected WebSocket clients
+const wsClients = new Set();
+
+// Get files from Downloads directory
+function getDownloadFilesFromDisk() {
+  try {
+    if (!fs.existsSync(DEFAULT_DOWNLOAD_SOURCE_DIR)) {
+      return [];
+    }
+
+    const files = fs.readdirSync(DEFAULT_DOWNLOAD_SOURCE_DIR, { withFileTypes: true });
+    return files
+      .filter(file => file.isFile())
+      .map(file => {
+        const filePath = path.join(DEFAULT_DOWNLOAD_SOURCE_DIR, file.name);
+        const stat = fs.statSync(filePath);
+        
+        return {
+          name: file.name,
+          fileSize: stat.size,
+          downloadLink: `http://localhost:3000/api/download-from-disk/${encodeURIComponent(file.name)}`,
+        };
+      });
+  } catch (error) {
+    console.error("[WS] Error reading Downloads directory:", error);
+    return [];
+  }
+}
+
+// When a client connects
+wss.on("connection", (ws) => {
+  console.log("[WS] Client connected");
+  wsClients.add(ws);
+
+  // Send current file list from Downloads directory to newly connected client
+  const fileList = getDownloadFilesFromDisk();
+
+  ws.send(JSON.stringify({ type: "file_list", files: fileList }));
+
+  ws.on("close", () => {
+    wsClients.delete(ws);
+  });
+});
+
+// Broadcast to all connected clients whenever a file is uploaded
+function broadcastFileMetadata() {
+  const fileList = getDownloadFilesFromDisk();
+
+  wsClients.forEach((ws) => {
+    if (ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: "file_list", files: fileList }));
+    }
+  });
+}
+
+// Call broadcastFileMetadata() in your /api/upload endpoint after saving the file

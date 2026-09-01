@@ -43,3 +43,22 @@ async function scanDirectory(dirHandle, currentPath, snapshot) {
     }
   }
 }
+
+/**
+ * Write a blob to the file system using File System Access API
+ * @param {FileSystemDirectoryHandle} directoryHandle - The directory to write to
+ * @param {string} fileName - Name of the file to write
+ * @param {Blob} blob - The blob data to write
+ */
+export async function writeBlobToDirectory(directoryHandle, fileName, blob) {
+  try {
+    const fileHandle = await directoryHandle.getFileHandle(fileName, { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    console.log(`[FS] Successfully wrote file: ${fileName}`);
+  } catch (error) {
+    console.error(`[FS] Error writing file ${fileName}:`, error);
+    throw error;
+  }
+}

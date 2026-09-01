@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { pickDirectory } from "./fileSystem";
+import { pickDirectory, writeBlobToDirectory } from "./filesystem";
 import { startMonitoring } from "./monitor";
 import { initDB, saveStateToIndexedDB, restoreStateFromIndexedDB } from "./db";
 import { WebSocketManager } from "./websocket";
@@ -44,6 +44,7 @@ function App() {
   const swRef = useRef(null);
   const wsManagerRef = useRef(null);
   const dbInitializedRef = useRef(false);
+  const directoryHandleRef = useRef(null);
 
   // Initialize database and restore state on mount
   useEffect(() => {
@@ -134,6 +135,16 @@ function App() {
 
       if (message.type === "UPLOAD_SUCCESS") {
         console.log("SW: Upload success -", message.filePath);
+        // Track this file as uploaded so monitoring won't re-add it
+        setUploadedFilesPaths(prev => 
+          new Set([...prev, message.filePath])
+        );
+        
+        // Remove successfully uploaded file from pending queue
+        setPendingFiles(prev => 
+          prev.filter(f => f.path !== message.filePath)
+        );
+        console.log("Pending files after upload success:", pendingFiles.length - 1);
       } else if (message.type === "UPLOAD_BATCH_COMPLETE") {
         console.log("SW: Upload batch complete", message);
         setRetryCount(
@@ -163,13 +174,33 @@ function App() {
             Object.entries(message.downloadRetryCount || {})
           )
         );
-        // Add downloaded files to pending uploads
-        if (message.downloadedFiles) {
-          setPendingFiles((prev) => [
-            ...prev,
-            ...message.downloadedFiles,
-          ]);
+        
+        // Write downloaded files to the selected directory
+        if (message.downloadedFiles && directoryHandleRef.current) {
+          message.downloadedFiles.forEach(async (file) => {
+            try {
+              await writeBlobToDirectory(
+                directoryHandleRef.current,
+                file.name,
+                file.blob
+              );
+              console.log(`[App] Successfully saved downloaded file: ${file.name}`);
+            } catch (error) {
+              console.error(
+                `[App] Error saving downloaded file ${file.name}:`,
+                error
+              );
+            }
+          });
         }
+        
+        // Remove successfully downloaded files from download queue
+        const successfulFileNames = new Set(
+          (message.downloadedFiles || []).map(f => f.name)
+        );
+        setDownloadQueue(prev => 
+          prev.filter(file => !successfulFileNames.has(file.name))
+        );
       } else if (
         message.type === "BACKGROUND_FETCH_COMPLETE"
       ) {
@@ -198,6 +229,9 @@ function App() {
     try {
       const directoryHandle =
         await pickDirectory();
+
+      // Store the directory handle for later use in downloads
+      directoryHandleRef.current = directoryHandle;
 
       setFolderName(directoryHandle.name);
       setUploadedFilesPaths(new Set()); // Reset tracked uploads for new folder
@@ -262,7 +296,7 @@ function App() {
     }
 
     // Create WebSocket manager with reconnection
-    const wsManager = new WebSocketManager("ws://localhost:8080", {
+    const wsManager = new WebSocketManager("ws://localhost:3000", {
       maxAttempts: 5,
       baseDelay: 1000,
       maxDelay: 30000,
@@ -274,12 +308,18 @@ function App() {
         console.log("WebSocket connected");
       } else if (event.type === "message") {
         try {
-          const metadata = event.data;
-          const metadataArray = Array.isArray(metadata)
-            ? metadata
-            : [metadata];
-
-          setDownloadQueue((prev) => [...prev, ...metadataArray]);
+          const message = event.data;
+          
+          // Handle file_list message from server
+          if (message.type === "file_list" && message.files) {
+            console.log("[WS] Received file list:", message.files);
+            setDownloadQueue((prev) => {
+              // Filter out files that are already in the queue to avoid duplicates
+              const existingNames = new Set(prev.map(f => f.name));
+              const newFiles = message.files.filter(f => !existingNames.has(f.name));
+              return [...prev, ...newFiles];
+            });
+          }
         } catch (error) {
           console.error("Failed to process WebSocket message:", error);
         }
@@ -287,7 +327,8 @@ function App() {
         console.error("WebSocket error:", event.error);
       } else if (event.type === "maxReconnectAttemptsReached") {
         console.error("WebSocket: Max reconnection attempts reached");
-        alert("Failed to connect to download service. Please try again.");
+        //disabled autodownload if max attempts reached
+        setIsAutomaticDownload(false);
       }
     });
 
@@ -587,8 +628,8 @@ function App() {
         {downloadQueue.length > 0 && (
           <div className="change-card">
             <ul>
-              {downloadQueue.map((file) => (
-                <li key={file.name}>
+              {downloadQueue.map((file, index) => (
+                <li key={file.name || index}>
                   {file.name} ({(file.fileSize / 1024).toFixed(2)} KB)
                 </li>
               ))}
