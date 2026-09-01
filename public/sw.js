@@ -1,0 +1,306 @@
+// Service Worker for handling uploads/downloads in background
+// Import configuration and API utilities
+// Note: Use importScripts for external dependencies in Service Worker
+
+const CACHE_NAME = "directory-monitor-v1";
+
+const API_CONFIG = {
+  UPLOAD_ENDPOINT: "http://localhost:3000/api/upload",
+  DOWNLOAD_ENDPOINT: "http://localhost:3000/api/download",
+  REQUEST_TIMEOUT: 30000,
+  MAX_RETRIES: 5,
+};
+
+/**
+ * Upload a single file to the server
+ */
+async function uploadFile(file, filePath) {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("filePath", filePath);
+  formData.append("fileName", file.name);
+  formData.append("fileSize", file.size);
+  formData.append("lastModified", file.lastModified);
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(
+    () => controller.abort(),
+    API_CONFIG.REQUEST_TIMEOUT
+  );
+
+  try {
+    const response = await fetch(API_CONFIG.UPLOAD_ENDPOINT, {
+      method: "POST",
+      body: formData,
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      const errorData = await response.json().catch(() => ({}));
+      throw new Error(
+        errorData.message || `Upload failed with status ${response.status}`
+      );
+    }
+
+    const result = await response.json();
+    return {
+      success: true,
+      message: "File uploaded successfully",
+      fileId: result.fileId,
+    };
+  } catch (error) {
+    clearTimeout(timeoutId);
+
+    if (error.name === "AbortError") {
+      throw new Error("Upload timeout - request took too long");
+    }
+
+    throw error;
+  }
+}
+
+/**
+ * Download a file from the server
+ */
+async function downloadFile(fileMetadata) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(
+    () => controller.abort(),
+    API_CONFIG.REQUEST_TIMEOUT
+  );
+
+  try {
+    const response = await fetch(fileMetadata.downloadLink, {
+      method: "GET",
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      throw new Error(
+        `Download failed with status ${response.status}`
+      );
+    }
+
+    const blob = await response.blob();
+    return blob;
+  } catch (error) {
+    clearTimeout(timeoutId);
+
+    if (error.name === "AbortError") {
+      throw new Error("Download timeout - request took too long");
+    }
+
+    throw error;
+  }
+}
+
+self.addEventListener("install", (event) => {
+  console.log("[SW] Installing Service Worker");
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (event) => {
+  console.log("[SW] Activating Service Worker");
+  event.waitUntil(
+    caches.keys().then((cacheNames) => {
+      return Promise.all(
+        cacheNames.map((cacheName) => {
+          if (cacheName !== CACHE_NAME) {
+            console.log("[SW] Deleting old cache:", cacheName);
+            return caches.delete(cacheName);
+          }
+        })
+      );
+    })
+  );
+  self.clients.claim();
+});
+
+self.addEventListener("message", (event) => {
+  const { type, payload } = event.data;
+
+  if (type === "UPLOAD_FILES") {
+    handleUpload(event, payload);
+  } else if (type === "DOWNLOAD_FILES") {
+    handleDownload(event, payload);
+  } else if (type === "SYNC_STATE") {
+    handleStateSync(event, payload);
+  }
+});
+
+/**
+ * Handle file uploads in the background
+ */
+async function handleUpload(event, payload) {
+  const { filesToUpload, retryCount } = payload;
+  const MAX_RETRIES = API_CONFIG.MAX_RETRIES;
+
+  let successCount = 0;
+  let successfulFilePaths = [];
+  let failedFiles = [];
+  let permanentlyFailedFiles = [];
+  const newRetryCount = new Map(
+    Object.entries(retryCount || {})
+  );
+
+  for (const file of filesToUpload) {
+    const fileRetries = newRetryCount.get(file.path) || 0;
+
+    if (fileRetries >= MAX_RETRIES) {
+      permanentlyFailedFiles.push(file);
+      newRetryCount.delete(file.path);
+      continue;
+    }
+
+    try {
+      console.log(
+        `[SW] Uploading file: ${file.path} (attempt ${fileRetries + 1}/${MAX_RETRIES})`
+      );
+
+      // Use actual API call to upload file
+      await uploadFile(file.file, file.path);
+
+      successCount++;
+      successfulFilePaths.push(file.path);
+      newRetryCount.delete(file.path);
+
+      // Notify client of successful upload
+      notifyClients({
+        type: "UPLOAD_SUCCESS",
+        filePath: file.path,
+      });
+
+      console.log(`[SW] Successfully uploaded: ${file.path}`);
+    } catch (error) {
+      console.error(
+        `[SW] Failed to upload ${file.path} (attempt ${fileRetries + 1}):`,
+        error.message
+      );
+      failedFiles.push(file);
+      newRetryCount.set(file.path, fileRetries + 1);
+
+      notifyClients({
+        type: "UPLOAD_FAILED",
+        filePath: file.path,
+        error: error.message,
+      });
+    }
+  }
+
+  notifyClients({
+    type: "UPLOAD_BATCH_COMPLETE",
+    successCount,
+    successfulFilePaths,
+    failedFiles,
+    permanentlyFailedFiles,
+    retryCount: Object.fromEntries(newRetryCount),
+  });
+}
+
+/**
+ * Handle file downloads in the background
+ */
+async function handleDownload(event, payload) {
+  const { downloadQueue, downloadRetryCount } = payload;
+  const MAX_RETRIES = API_CONFIG.MAX_RETRIES;
+
+  let successCount = 0;
+  let failedFiles = [];
+  let permanentlyFailedFiles = [];
+  const newDownloadRetryCount = new Map(
+    Object.entries(downloadRetryCount || {})
+  );
+  const downloadedFiles = [];
+
+  for (const fileMetadata of downloadQueue) {
+    const fileRetries =
+      newDownloadRetryCount.get(fileMetadata.name) || 0;
+
+    if (fileRetries >= MAX_RETRIES) {
+      permanentlyFailedFiles.push(fileMetadata);
+      newDownloadRetryCount.delete(fileMetadata.name);
+      continue;
+    }
+
+    try {
+      console.log(
+        `[SW] Downloading file: ${fileMetadata.name} (attempt ${fileRetries + 1}/${MAX_RETRIES})`
+      );
+
+      // Use actual API call to download file
+      const blob = await downloadFile(fileMetadata);
+
+      const fileObj = {
+        name: fileMetadata.name,
+        path: fileMetadata.name,
+        size: fileMetadata.fileSize,
+        lastModified: Date.now(),
+        blob, // Store blob for later use
+      };
+
+      downloadedFiles.push(fileObj);
+      successCount++;
+      newDownloadRetryCount.delete(fileMetadata.name);
+
+      notifyClients({
+        type: "DOWNLOAD_SUCCESS",
+        fileName: fileMetadata.name,
+      });
+
+      console.log(`[SW] Successfully downloaded: ${fileMetadata.name}`);
+    } catch (error) {
+      console.error(
+        `[SW] Failed to download ${fileMetadata.name} (attempt ${fileRetries + 1}):`,
+        error.message
+      );
+      failedFiles.push(fileMetadata);
+      newDownloadRetryCount.set(
+        fileMetadata.name,
+        fileRetries + 1
+      );
+
+      notifyClients({
+        type: "DOWNLOAD_FAILED",
+        fileName: fileMetadata.name,
+        error: error.message,
+      });
+    }
+  }
+
+  notifyClients({
+    type: "DOWNLOAD_BATCH_COMPLETE",
+    successCount,
+    failedFiles,
+    permanentlyFailedFiles,
+    downloadedFiles,
+    downloadRetryCount: Object.fromEntries(
+      newDownloadRetryCount
+    ),
+  });
+}
+
+/**
+ * Handle state synchronization
+ */
+async function handleStateSync(event, payload) {
+  console.log("[SW] State sync requested", payload);
+  notifyClients({
+    type: "STATE_SYNCED",
+    state: payload,
+  });
+}
+
+/**
+ * Notify all clients of updates
+ */
+function notifyClients(message) {
+  self.clients.matchAll().then((clients) => {
+    clients.forEach((client) => {
+      client.postMessage(message);
+    });
+  });
+}

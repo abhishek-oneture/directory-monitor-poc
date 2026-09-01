@@ -1,6 +1,9 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { pickDirectory } from "./fileSystem";
 import { startMonitoring } from "./monitor";
+import { initDB, saveStateToIndexedDB, restoreStateFromIndexedDB } from "./db";
+import { WebSocketManager } from "./websocket";
+import { isBackgroundFetchSupported, startBackgroundFetch } from "./backgroundFetch";
 
 function App() {
   const [folderName, setFolderName] =
@@ -32,11 +35,164 @@ function App() {
   const [isDownloading, setIsDownloading] =
     useState(false);
 
-  const [wsConnection, setWsConnection] =
-    useState(null);
-
   const [downloadRetryCount, setDownloadRetryCount] =
     useState(new Map());
+
+  const [uploadedFilesPaths, setUploadedFilesPaths] =
+    useState(new Set());
+
+  const swRef = useRef(null);
+  const wsManagerRef = useRef(null);
+  const dbInitializedRef = useRef(false);
+
+  // Initialize database and restore state on mount
+  useEffect(() => {
+    const initializeApp = async () => {
+      try {
+        // Initialize IndexedDB
+        if (!dbInitializedRef.current) {
+          await initDB();
+          dbInitializedRef.current = true;
+          console.log("Database initialized");
+        }
+
+        // Restore state from IndexedDB
+        const savedState = await restoreStateFromIndexedDB();
+        if (savedState) {
+          console.log("Restoring state from IndexedDB:", savedState);
+          setPendingFiles(savedState.pendingFiles || []);
+          setDownloadQueue(savedState.downloadQueue || []);
+          setRetryCount(savedState.retryCount || new Map());
+          setDownloadRetryCount(
+            savedState.downloadRetryCount || new Map()
+          );
+          setFolderName(savedState.folderName || "");
+          setIsMonitoring(
+            savedState.isMonitoring || false
+          );
+          setIsAutomaticUpload(
+            savedState.isAutomaticUpload || false
+          );
+          setIsAutomaticDownload(
+            savedState.isAutomaticDownload || false
+          );
+        }
+
+        // Get Service Worker reference
+        if ("serviceWorker" in navigator) {
+          const registration =
+            await navigator.serviceWorker.ready;
+          swRef.current = registration;
+          console.log("Service Worker ready");
+        }
+      } catch (error) {
+        console.error("App initialization error:", error);
+      }
+    };
+
+    initializeApp();
+
+    return () => {
+      // Cleanup
+      if (wsManagerRef.current) {
+        wsManagerRef.current.close();
+      }
+    };
+  }, []);
+
+  // Save state to IndexedDB whenever it changes
+  useEffect(() => {
+    if (dbInitializedRef.current) {
+      saveStateToIndexedDB({
+        pendingFiles,
+        downloadQueue,
+        retryCount,
+        downloadRetryCount,
+        folderName,
+        isMonitoring,
+        isAutomaticUpload,
+        isAutomaticDownload,
+      }).catch((error) => {
+        console.error("Failed to save state:", error);
+      });
+    }
+  }, [
+    pendingFiles,
+    downloadQueue,
+    retryCount,
+    downloadRetryCount,
+    folderName,
+    isMonitoring,
+    isAutomaticUpload,
+    isAutomaticDownload,
+  ]);
+
+  // Register Service Worker message listener with latest state
+  useEffect(() => {
+    const handleServiceWorkerMessage = (event) => {
+      const message = event.data;
+
+      if (message.type === "UPLOAD_SUCCESS") {
+        console.log("SW: Upload success -", message.filePath);
+      } else if (message.type === "UPLOAD_BATCH_COMPLETE") {
+        console.log("SW: Upload batch complete", message);
+        setRetryCount(
+          new Map(Object.entries(message.retryCount || {}))
+        );
+        
+        // Remove only successfully uploaded files from pending queue
+        const successfulPaths = new Set(message.successfulFilePaths || []);
+        console.log("Successfully uploaded paths:", Array.from(successfulPaths));
+        
+        // Track these files as uploaded so monitoring won't re-add them
+        setUploadedFilesPaths(prev => 
+          new Set([...prev, ...successfulPaths])
+        );
+        
+        setPendingFiles(prev => {
+          const filtered = prev.filter(f => !successfulPaths.has(f.path));
+          console.log("Pending files before:", prev.length, "After:", filtered.length);
+          return filtered;
+        });
+      } else if (message.type === "DOWNLOAD_SUCCESS") {
+        console.log("SW: Download success -", message.fileName);
+      } else if (message.type === "DOWNLOAD_BATCH_COMPLETE") {
+        console.log("SW: Download batch complete", message);
+        setDownloadRetryCount(
+          new Map(
+            Object.entries(message.downloadRetryCount || {})
+          )
+        );
+        // Add downloaded files to pending uploads
+        if (message.downloadedFiles) {
+          setPendingFiles((prev) => [
+            ...prev,
+            ...message.downloadedFiles,
+          ]);
+        }
+      } else if (
+        message.type === "BACKGROUND_FETCH_COMPLETE"
+      ) {
+        console.log("Background fetch completed:", message.fetchId);
+      } else if (message.type === "BACKGROUND_FETCH_FAILED") {
+        console.error("Background fetch failed:", message.fetchId);
+      }
+    };
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.addEventListener(
+        "message",
+        handleServiceWorkerMessage
+      );
+
+      return () => {
+        navigator.serviceWorker.removeEventListener(
+          "message",
+          handleServiceWorkerMessage
+        );
+      };
+    }
+  }, []);
 
   const handleSelectFolder = async () => {
     try {
@@ -44,11 +200,21 @@ function App() {
         await pickDirectory();
 
       setFolderName(directoryHandle.name);
+      setUploadedFilesPaths(new Set()); // Reset tracked uploads for new folder
 
       const stopFn =
         await startMonitoring(
           directoryHandle,
           ({ added }) => {
+            // Filter out files that have already been uploaded
+            const newFiles = added.filter(
+              file => !uploadedFilesPaths.has(file.path)
+            );
+
+            if (newFiles.length === 0) {
+              return; // Don't add any files if they're all already uploaded
+            }
+
             setPendingFiles((previousFiles) => {
               const filesByPath = new Map(
                 previousFiles.map((file) => [
@@ -57,7 +223,7 @@ function App() {
                 ])
               );
 
-              for (const file of added) {
+              for (const file of newFiles) {
                 filesByPath.set(file.path, file);
               }
 
@@ -84,151 +250,118 @@ function App() {
     setIsAutomaticDownload(false);
   };
 
-  // WebSocket connection effect for downloads
+  // WebSocket connection effect for downloads (with reconnection logic)
   useEffect(() => {
     if (!isAutomaticDownload || !folderName) {
       // Close WebSocket if download is disabled
-      if (wsConnection) {
-        wsConnection.close();
-        setWsConnection(null);
+      if (wsManagerRef.current) {
+        wsManagerRef.current.close();
+        wsManagerRef.current = null;
       }
       return;
     }
 
-    // Connect to WebSocket
-    const ws = new WebSocket("ws://localhost:8080"); // Update with your WebSocket URL
+    // Create WebSocket manager with reconnection
+    const wsManager = new WebSocketManager("ws://localhost:8080", {
+      maxAttempts: 5,
+      baseDelay: 1000,
+      maxDelay: 30000,
+    });
 
-    ws.onopen = () => {
-      console.log("WebSocket connected");
-    };
+    // Handle WebSocket messages
+    wsManager.onMessage((event) => {
+      if (event.type === "open") {
+        console.log("WebSocket connected");
+      } else if (event.type === "message") {
+        try {
+          const metadata = event.data;
+          const metadataArray = Array.isArray(metadata)
+            ? metadata
+            : [metadata];
 
-    ws.onmessage = (event) => {
-      try {
-        const metadata = JSON.parse(event.data);
-        // Assume metadata is an array of objects with: name, downloadLink, fileSize
-        const metadataArray = Array.isArray(metadata)
-          ? metadata
-          : [metadata];
-
-        setDownloadQueue((prev) => [...prev, ...metadataArray]);
-      } catch (error) {
-        console.error("Failed to parse WebSocket message:", error);
+          setDownloadQueue((prev) => [...prev, ...metadataArray]);
+        } catch (error) {
+          console.error("Failed to process WebSocket message:", error);
+        }
+      } else if (event.type === "error") {
+        console.error("WebSocket error:", event.error);
+      } else if (event.type === "maxReconnectAttemptsReached") {
+        console.error("WebSocket: Max reconnection attempts reached");
+        alert("Failed to connect to download service. Please try again.");
       }
-    };
+    });
 
-    ws.onerror = (error) => {
-      console.error("WebSocket error:", error);
-    };
-
-    ws.onclose = () => {
-      console.log("WebSocket disconnected");
-    };
-
-    setWsConnection(ws);
+    wsManagerRef.current = wsManager;
+    wsManager.connect();
 
     return () => {
-      ws.close();
+      if (wsManagerRef.current) {
+        wsManagerRef.current.close();
+      }
     };
   }, [isAutomaticDownload, folderName]);
 
-  // Auto-download effect
+  // Auto-download effect (Phase 2 & 3: Service Worker + Background Fetch)
   useEffect(() => {
     const downloadFiles = async () => {
-      if (downloadQueue.length === 0 || !stopMonitoringFn) {
+      if (downloadQueue.length === 0 || !swRef.current) {
         return;
       }
 
       setIsDownloading(true);
 
-      let successCount = 0;
-      let failedFiles = [];
-      let permanentlyFailedFiles = [];
-      const MAX_RETRIES = 5;
-      const newDownloadRetryCount = new Map(
-        downloadRetryCount
-      );
-      const downloadedFileObjects = [];
-
-      // Download files sequentially
-      for (const fileMetadata of downloadQueue) {
-        const fileRetries =
-          newDownloadRetryCount.get(fileMetadata.name) || 0;
-
-        // Skip if max retries exceeded
-        if (fileRetries >= MAX_RETRIES) {
-          permanentlyFailedFiles.push(fileMetadata);
-          newDownloadRetryCount.delete(fileMetadata.name);
-          // Remove from queue
-          setDownloadQueue((prev) =>
-            prev.filter((f) => f.name !== fileMetadata.name)
-          );
-          continue;
-        }
-
+      // Check if Background Fetch is supported
+      if (isBackgroundFetchSupported()) {
         try {
-          // Simulate download - replace with actual download logic
-          await new Promise((resolve) =>
-            setTimeout(resolve, 1000)
+          console.log("Using Background Fetch API");
+          
+          // Prepare download requests for Background Fetch
+          const requests = downloadQueue.map((file) => ({
+            url: file.downloadLink,
+            method: "GET",
+            headers: {
+              "Content-Disposition": `attachment; filename="${file.name}"`,
+            },
+          }));
+
+          // Start background fetch
+          await startBackgroundFetch(
+            `download-${Date.now()}`,
+            requests,
+            {
+              title: "Downloading Files",
+              downloadTotal: downloadQueue.reduce(
+                (sum, f) => sum + (f.fileSize || 0),
+                0
+              ),
+            }
           );
 
-          // TODO: Replace with actual file download to folder
-          // For now, create a mock file object
-          const fileObj = {
-            name: fileMetadata.name,
-            path: fileMetadata.name,
-            size: fileMetadata.fileSize,
-            lastModified: Date.now(),
-          };
-
-          downloadedFileObjects.push(fileObj);
-          successCount++;
-
-          // Remove successfully downloaded file from queue
-          setDownloadQueue((prev) =>
-            prev.filter((f) => f.name !== fileMetadata.name)
-          );
-
-          // Clear retry count on success
-          newDownloadRetryCount.delete(fileMetadata.name);
-
-          // Add to pending files for upload
-          setPendingFiles((prev) => [
-            ...prev,
-            fileObj,
-          ]);
+          console.log("Background Fetch started");
+          setDownloadQueue([]);
+          setIsDownloading(false);
+          return;
         } catch (error) {
           console.error(
-            `Failed to download ${fileMetadata.name}:`,
+            "Background Fetch failed, falling back to SW:",
             error
-          );
-          failedFiles.push(fileMetadata);
-
-          // Increment retry count
-          newDownloadRetryCount.set(
-            fileMetadata.name,
-            fileRetries + 1
           );
         }
       }
 
-      setDownloadRetryCount(newDownloadRetryCount);
-
-      if (successCount > 0) {
-        console.warn(
-          `${successCount} file(s) downloaded successfully.`
-        );
-      }
-
-      if (failedFiles.length > 0) {
-        console.warn(
-          `${failedFiles.length} file(s) failed to download. Will retry next time.`
-        );
-      }
-
-      if (permanentlyFailedFiles.length > 0) {
-        console.warn(
-          `${permanentlyFailedFiles.length} file(s) exceeded max retry limit (5) and were removed:\n${permanentlyFailedFiles.map((f) => f.name).join("\n")}`
-        );
+      // Fallback: Use Service Worker for download
+      console.log("Using Service Worker for downloads");
+      
+      if (swRef.current?.active) {
+        swRef.current.active.postMessage({
+          type: "DOWNLOAD_FILES",
+          payload: {
+            downloadQueue,
+            downloadRetryCount: Object.fromEntries(
+              downloadRetryCount
+            ),
+          },
+        });
       }
 
       setIsDownloading(false);
@@ -246,26 +379,20 @@ function App() {
     downloadQueue,
     isDownloading,
     downloadRetryCount,
-    stopMonitoringFn,
   ]);
 
-  // Auto-upload effect
+  // Auto-upload effect (Phase 2: Service Worker)
   useEffect(() => {
     const uploadFiles = async () => {
-      if (pendingFiles.length === 0) {
+      if (pendingFiles.length === 0 || !swRef.current) {
         return;
       }
 
       setIsUploading(true);
 
-      let successCount = 0;
-      let failedFiles = [];
-      let permanentlyFailedFiles = [];
       let filesToUpload = [];
       let totalSize = 0;
-      const MAX_RETRIES = 5;
       const MAX_BATCH_SIZE = 520 * 1024 * 1024; // 520MB
-      const newRetryCount = new Map(retryCount);
 
       // Select files for this batch (up to 520MB)
       for (const file of pendingFiles) {
@@ -276,61 +403,15 @@ function App() {
         }
       }
 
-      // Upload files sequentially
-      for (const file of filesToUpload) {
-        const fileRetries = newRetryCount.get(file.path) || 0;
-
-        // Skip if max retries exceeded
-        if (fileRetries >= MAX_RETRIES) {
-          permanentlyFailedFiles.push(file);
-          newRetryCount.delete(file.path);
-          // Remove from pending
-          setPendingFiles((prev) =>
-            prev.filter((f) => f.path !== file.path)
-          );
-          continue;
-        }
-
-        try {
-          await new Promise((resolve) =>
-            setTimeout(resolve, 1000)
-          );
-
-          // Simulate upload - replace with actual API call
-          successCount++;
-
-          // Remove successfully uploaded file
-          setPendingFiles((prev) =>
-            prev.filter((f) => f.path !== file.path)
-          );
-
-          // Clear retry count on success
-          newRetryCount.delete(file.path);
-        } catch (error) {
-          console.error(`Failed to upload ${file.path}:`, error);
-          failedFiles.push(file);
-
-          // Increment retry count
-          newRetryCount.set(file.path, fileRetries + 1);
-        }
-      }
-
-      setRetryCount(newRetryCount);
-
-      if (successCount > 0) {
-        console.log(`${successCount} file(s) uploaded successfully.`);
-      }
-
-      if (failedFiles.length > 0) {
-        console.warn(
-          `${failedFiles.length} file(s) failed to upload. Will retry next time.`
-        );
-      }
-
-      if (permanentlyFailedFiles.length > 0) {
-        console.warn(
-          `${permanentlyFailedFiles.length} file(s) exceeded max retry limit (5) and were removed:\n${permanentlyFailedFiles.map((f) => f.path).join("\n")}`
-        );
+      // Send upload request to Service Worker
+      if (swRef.current?.active) {
+        swRef.current.active.postMessage({
+          type: "UPLOAD_FILES",
+          payload: {
+            filesToUpload,
+            retryCount: Object.fromEntries(retryCount),
+          },
+        });
       }
 
       setIsUploading(false);
@@ -348,14 +429,9 @@ function App() {
 
     setIsUploading(true);
 
-    let successCount = 0;
-    let failedFiles = [];
-    let permanentlyFailedFiles = [];
     let filesToUpload = [];
     let totalSize = 0;
-    const MAX_RETRIES = 5;
     const MAX_BATCH_SIZE = 520 * 1024 * 1024; // 520MB
-    const newRetryCount = new Map(retryCount);
 
     // Select files for this batch (up to 520MB)
     for (const file of pendingFiles) {
@@ -366,64 +442,64 @@ function App() {
       }
     }
 
-    // Upload files sequentially
-    for (const file of filesToUpload) {
-      const fileRetries = newRetryCount.get(file.path) || 0;
-
-      // Skip if max retries exceeded
-      if (fileRetries >= MAX_RETRIES) {
-        permanentlyFailedFiles.push(file);
-        newRetryCount.delete(file.path);
-        // Remove from pending
-        setPendingFiles((prev) =>
-          prev.filter((f) => f.path !== file.path)
-        );
-        continue;
-      }
-
-      try {
-        await new Promise((resolve) =>
-          setTimeout(resolve, 1000)
-        );
-
-        // Simulate upload - replace with actual API call
-        successCount++;
-
-        // Remove successfully uploaded file
-        setPendingFiles((prev) =>
-          prev.filter((f) => f.path !== file.path)
-        );
-
-        // Clear retry count on success
-        newRetryCount.delete(file.path);
-      } catch (error) {
-        console.error(`Failed to upload ${file.path}:`, error);
-        failedFiles.push(file);
-
-        // Increment retry count
-        newRetryCount.set(file.path, fileRetries + 1);
-      }
-    }
-
-    setRetryCount(newRetryCount);
-
-    if (successCount > 0) {
-      console.log(`${successCount} file(s) uploaded successfully.`);
-    }
-
-    if (failedFiles.length > 0) {
-      console.warn(
-        `${failedFiles.length} file(s) failed to upload. Will retry next time.`
-      );
-    }
-
-    if (permanentlyFailedFiles.length > 0) {
-      console.error(
-        `${permanentlyFailedFiles.length} file(s) exceeded max retry limit (5) and were removed:\n${permanentlyFailedFiles.map((f) => f.path).join("\n")}`
-      );
+    // Send upload request to Service Worker
+    if (swRef.current?.active) {
+      swRef.current.active.postMessage({
+        type: "UPLOAD_FILES",
+        payload: {
+          filesToUpload,
+          retryCount: Object.fromEntries(retryCount),
+        },
+      });
+    } else {
+      // Fallback: Show error if SW not ready
+      alert("Service Worker not ready. Please try again.");
+      setIsUploading(false);
+      return;
     }
 
     setIsUploading(false);
+  };
+
+  const handleClearUploadQueue = async () => {
+    if (pendingFiles.length === 0) {
+      return;
+    }
+
+    if (
+      !confirm(
+        `Are you sure you want to clear ${pendingFiles.length} file(s) from the upload queue?`
+      )
+    ) {
+      return;
+    }
+
+    // Track cleared files so they won't be re-added by monitoring
+    setUploadedFilesPaths(prev =>
+      new Set([...prev, ...pendingFiles.map(f => f.path)])
+    );
+    
+    setPendingFiles([]);
+    setRetryCount(new Map());
+    console.log("Upload queue cleared");
+  };
+
+  const handleClearDownloadQueue = async () => {
+    if (downloadQueue.length === 0) {
+      return;
+    }
+
+    if (
+      !confirm(
+        `Are you sure you want to clear ${downloadQueue.length} file(s) from the download queue?`
+      )
+    ) {
+      return;
+    }
+
+    setDownloadQueue([]);
+    setDownloadRetryCount(new Map());
+    console.log("Download queue cleared");
   };
 
   return (
@@ -456,6 +532,14 @@ function App() {
       </button>
 
       <button
+        onClick={handleClearUploadQueue}
+        disabled={pendingFiles.length === 0}
+        className="clear-btn"
+      >
+        Clear Upload Queue
+      </button>
+
+      <button
         onClick={() => setIsAutomaticUpload(!isAutomaticUpload)}
         disabled={!isMonitoring}
       >
@@ -471,6 +555,14 @@ function App() {
         {isAutomaticDownload
           ? "Disable Auto Download"
           : "Enable Auto Download"}
+      </button>
+
+      <button
+        onClick={handleClearDownloadQueue}
+        disabled={downloadQueue.length === 0}
+        className="clear-btn"
+      >
+        Clear Download Queue
       </button>
 
       {folderName && (
