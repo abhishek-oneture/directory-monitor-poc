@@ -45,6 +45,28 @@ async function scanDirectory(dirHandle, currentPath, snapshot) {
 }
 
 /**
+ * Silently check whether read permission is still granted for a directory handle.
+ * Safe to call on mount - does not require a user gesture.
+ * @param {FileSystemDirectoryHandle} handle - The directory handle to check
+ * @returns {Promise<"granted"|"prompt"|"denied">} The current permission state
+ */
+export async function verifyDirectoryPermission(handle) {
+  return await handle.queryPermission({ mode: "read" });
+}
+
+/**
+ * Request read permission for a directory handle.
+ * Must only be invoked from a user gesture (e.g. a button click), never
+ * from a mount effect, since browsers require an active gesture for this
+ * call to succeed.
+ * @param {FileSystemDirectoryHandle} handle - The directory handle to request permission for
+ * @returns {Promise<"granted"|"prompt"|"denied">} The resulting permission state
+ */
+export async function requestDirectoryPermission(handle) {
+  return await handle.requestPermission({ mode: "read" });
+}
+
+/**
  * Write a blob to the file system using File System Access API
  * @param {FileSystemDirectoryHandle} directoryHandle - The directory to write to
  * @param {string} fileName - Name of the file to write

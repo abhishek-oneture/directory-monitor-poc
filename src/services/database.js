@@ -100,3 +100,52 @@ export async function clearStateFromIndexedDB() {
     request.onsuccess = () => resolve();
   });
 }
+
+/**
+ * Save a FileSystemDirectoryHandle to IndexedDB under a dedicated key,
+ * separate from the JSON-serializable "state" blob.
+ */
+export async function saveDirectoryHandle(handle) {
+  if (!db) await initDB();
+
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_NAME], "readwrite");
+    const store = transaction.objectStore(STORE_NAME);
+    const request = store.put(handle, "directoryHandle");
+
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve();
+  });
+}
+
+/**
+ * Retrieve the persisted FileSystemDirectoryHandle, if any.
+ */
+export async function getDirectoryHandle() {
+  if (!db) await initDB();
+
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_NAME], "readonly");
+    const store = transaction.objectStore(STORE_NAME);
+    const request = store.get("directoryHandle");
+
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve(request.result || null);
+  });
+}
+
+/**
+ * Remove the persisted directory handle.
+ */
+export async function clearDirectoryHandle() {
+  if (!db) await initDB();
+
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_NAME], "readwrite");
+    const store = transaction.objectStore(STORE_NAME);
+    const request = store.delete("directoryHandle");
+
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve();
+  });
+}

@@ -1,14 +1,25 @@
 import { useState, useEffect, useRef } from "react";
-import { pickDirectory, writeBlobToDirectory } from "../services/filesystem";
+import {
+  pickDirectory,
+  writeBlobToDirectory,
+  verifyDirectoryPermission,
+  requestDirectoryPermission,
+} from "../services/filesystem";
 import { startMonitoring } from "../utils/monitor";
-import { initDB, saveStateToIndexedDB, restoreStateFromIndexedDB } from "../services/database";
+import {
+  initDB,
+  saveStateToIndexedDB,
+  restoreStateFromIndexedDB,
+  saveDirectoryHandle,
+  getDirectoryHandle,
+} from "../services/database";
 import { WebSocketManager } from "../services/websocket";
 import { isBackgroundFetchSupported, startBackgroundFetch } from "../utils/backgroundFetch";
 
 const MAX_BATCH_SIZE = 520 * 1024 * 1024; // 520MB
 const WEBSOCKET_URL = "ws://localhost:3000";
 const WEBSOCKET_RECONNECT_OPTIONS = {
-  maxAttempts: 5,
+  maxAttempts: 3,
   baseDelay: 1000,
   maxDelay: 30000,
 };
@@ -61,6 +72,7 @@ function confirmThen(message, onConfirm) {
 function App() {
   const [folderName, setFolderName] = useState("");
   const [isMonitoring, setIsMonitoring] = useState(false);
+  const [needsReconfirmation, setNeedsReconfirmation] = useState(false);
   const [stopMonitoringFn, setStopMonitoringFn] = useState(null);
 
   const [pendingFiles, setPendingFiles] = useState([]);
@@ -78,9 +90,24 @@ function App() {
   const wsManagerRef = useRef(null);
   const dbInitializedRef = useRef(false);
   const directoryHandleRef = useRef(null);
+  const pendingHandleRef = useRef(null);
   const pendingFilesRef = useRef([]);
   const retryCountRef = useRef(new Map());
   const manualUploadRequestedRef = useRef(false);
+
+  // ---- Monitoring start-up helper (shared by mount-resume and select-folder) ----
+  const beginMonitoring = async (dirHandle) => {
+    directoryHandleRef.current = dirHandle;
+
+    const stopMonitoring = await startMonitoring(dirHandle, (changes) => {
+      setPendingFiles((prev) =>
+        mergeByKey(prev, changes.added.map((f) => ({ ...f, size: f.file.size })), "path")
+      );
+    });
+
+    setStopMonitoringFn(() => stopMonitoring);
+    setIsMonitoring(true);
+  };
 
   // ---- Persistence: initialize DB + restore state on mount ----
   useEffect(() => {
@@ -98,9 +125,23 @@ function App() {
           setDownloadQueue(savedState.downloadQueue || []);
           setRetryCount(savedState.retryCount || new Map());
           setDownloadRetryCount(savedState.downloadRetryCount || new Map());
-          setIsMonitoring(savedState.isMonitoring || false);
           setIsAutomaticUpload(savedState.isAutomaticUpload || false);
           setIsAutomaticDownload(savedState.isAutomaticDownload || false);
+
+          if (savedState.isMonitoring) {
+            const restoredHandle = await getDirectoryHandle();
+            if (restoredHandle) {
+              const permission = await verifyDirectoryPermission(restoredHandle);
+              if (permission === "granted") {
+                await beginMonitoring(restoredHandle);
+              } else {
+                pendingHandleRef.current = restoredHandle;
+                setNeedsReconfirmation(true);
+              }
+            } else {
+              setNeedsReconfirmation(true);
+            }
+          }
         }
       } catch (error) {
         console.error("Failed to initialize app:", error);
@@ -263,19 +304,38 @@ function App() {
   const handleSelectFolder = async () => {
     try {
       const dirHandle = await pickDirectory();
-      directoryHandleRef.current = dirHandle;
       setFolderName(dirHandle.name);
 
-      const stopMonitoring = await startMonitoring(dirHandle, (changes) => {
-        setPendingFiles((prev) =>
-          mergeByKey(prev, changes.added.map((f) => ({ ...f, size: f.file.size })), "path")
-        );
-      });
+      await beginMonitoring(dirHandle);
+      await saveDirectoryHandle(dirHandle);
 
-      setStopMonitoringFn(() => stopMonitoring);
-      setIsMonitoring(true);
+      setNeedsReconfirmation(false);
+      pendingHandleRef.current = null;
     } catch (error) {
       console.error("Error selecting folder:", error);
+    }
+  };
+
+  const handleResumeMonitoring = async () => {
+    const handle = pendingHandleRef.current;
+
+    if (!handle) {
+      await handleSelectFolder();
+      return;
+    }
+
+    try {
+      const permission = await requestDirectoryPermission(handle);
+      if (permission === "granted") {
+        await beginMonitoring(handle);
+        setNeedsReconfirmation(false);
+        pendingHandleRef.current = null;
+      } else {
+        setNeedsReconfirmation(true);
+      }
+    } catch (error) {
+      console.error("Error resuming monitoring:", error);
+      setNeedsReconfirmation(true);
     }
   };
 
@@ -284,6 +344,8 @@ function App() {
       stopMonitoringFn();
     }
     setIsMonitoring(false);
+    setNeedsReconfirmation(false);
+    pendingHandleRef.current = null;
   };
 
   // ---- WebSocket connection for downloads (with reconnection logic) ----
@@ -431,10 +493,12 @@ function App() {
     <div className="container">
       <h1>Directory Monitor POC</h1>
 
-      {!isMonitoring ? (
-        <button onClick={handleSelectFolder}>Select Folder</button>
-      ) : (
+      {isMonitoring ? (
         <button onClick={handleStopMonitoring}>Stop Monitoring</button>
+      ) : needsReconfirmation ? (
+        <button onClick={handleResumeMonitoring}>Resume Monitoring</button>
+      ) : (
+        <button onClick={handleSelectFolder}>Select Folder</button>
       )}
 
       <button
@@ -472,7 +536,12 @@ function App() {
         <div className="status">
           <strong>Folder:</strong> {folderName}
           <br />
-          <strong>Status:</strong> {isMonitoring ? "Monitoring" : "Stopped"}
+          <strong>Status:</strong>{" "}
+          {isMonitoring
+            ? "Monitoring"
+            : needsReconfirmation
+            ? "Needs Reconfirmation"
+            : "Stopped"}
         </div>
       )}
 
