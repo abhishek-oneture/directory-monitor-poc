@@ -1,11 +1,11 @@
-// Configuration for API endpoints
+// Configuration for API endpoints and helper functions
 
 export const API_CONFIG = {
   // Upload endpoint - receives FormData with file
-  UPLOAD_ENDPOINT: "http://localhost:3000/api/upload",
+  UPLOAD_ENDPOINT: "http://localhost:3000/api/upload_to_destination",
   
   // Download endpoint - receives download request
-  DOWNLOAD_ENDPOINT: "http://localhost:3000/api/download",
+  DOWNLOAD_ENDPOINT: "http://localhost:3000/api/download_to_staging",
   
   // Health check endpoint
   HEALTH_CHECK_ENDPOINT: "http://localhost:3000/api/health",

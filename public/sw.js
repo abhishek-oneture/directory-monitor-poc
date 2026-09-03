@@ -5,8 +5,8 @@
 const CACHE_NAME = "directory-monitor-v1";
 
 const API_CONFIG = {
-  UPLOAD_ENDPOINT: "http://localhost:3000/api/upload",
-  DOWNLOAD_ENDPOINT: "http://localhost:3000/api/download",
+  UPLOAD_ENDPOINT: "http://localhost:3000/api/upload_to_destination",
+  DOWNLOAD_ENDPOINT: "http://localhost:3000/api/download_to_staging",
   REQUEST_TIMEOUT: 30000,
   MAX_RETRIES: 5,
 };
@@ -100,24 +100,30 @@ async function downloadFile(fileMetadata) {
 
 self.addEventListener("install", (event) => {
   console.log("[SW] Installing Service Worker");
-  self.skipWaiting();
+  self.skipWaiting(); // Tell old SW to step aside
 });
 
 self.addEventListener("activate", (event) => {
   console.log("[SW] Activating Service Worker");
   event.waitUntil(
-    caches.keys().then((cacheNames) => {
-      return Promise.all(
-        cacheNames.map((cacheName) => {
-          if (cacheName !== CACHE_NAME) {
-            console.log("[SW] Deleting old cache:", cacheName);
-            return caches.delete(cacheName);
-          }
-        })
-      );
-    })
+    Promise.all([
+      // Clean up old caches
+      caches.keys().then((cacheNames) => {
+        return Promise.all(
+          cacheNames.map((cacheName) => {
+            if (cacheName !== CACHE_NAME) {
+              console.log("[SW] Deleting old cache:", cacheName);
+              return caches.delete(cacheName);
+            }
+          })
+        );
+      }),
+      // Claim all clients immediately
+      self.clients.claim().then(() => {
+        console.log("[SW] Claimed all clients - now active!");
+      }),
+    ])
   );
-  self.clients.claim();
 });
 
 self.addEventListener("message", (event) => {
@@ -138,6 +144,8 @@ self.addEventListener("message", (event) => {
 async function handleUpload(event, payload) {
   const { filesToUpload, retryCount } = payload;
   const MAX_RETRIES = API_CONFIG.MAX_RETRIES;
+
+  console.log(`[SW] Starting upload for ${filesToUpload.length} files`);
 
   let successCount = 0;
   let successfulFilePaths = [];
@@ -169,7 +177,7 @@ async function handleUpload(event, payload) {
       newRetryCount.delete(file.path);
 
       // Notify client of successful upload
-      notifyClients({
+      await notifyClients({
         type: "UPLOAD_SUCCESS",
         filePath: file.path,
       });
@@ -183,7 +191,7 @@ async function handleUpload(event, payload) {
       failedFiles.push(file);
       newRetryCount.set(file.path, fileRetries + 1);
 
-      notifyClients({
+      await notifyClients({
         type: "UPLOAD_FAILED",
         filePath: file.path,
         error: error.message,
@@ -191,7 +199,9 @@ async function handleUpload(event, payload) {
     }
   }
 
-  notifyClients({
+  console.log(`[SW] Upload batch complete: ${successCount} success, ${failedFiles.length} failed, ${permanentlyFailedFiles.length} permanent failures`);
+  
+  await notifyClients({
     type: "UPLOAD_BATCH_COMPLETE",
     successCount,
     successfulFilePaths,
@@ -246,7 +256,7 @@ async function handleDownload(event, payload) {
       successCount++;
       newDownloadRetryCount.delete(fileMetadata.name);
 
-      notifyClients({
+      await notifyClients({
         type: "DOWNLOAD_SUCCESS",
         fileName: fileMetadata.name,
       });
@@ -263,7 +273,7 @@ async function handleDownload(event, payload) {
         fileRetries + 1
       );
 
-      notifyClients({
+      await notifyClients({
         type: "DOWNLOAD_FAILED",
         fileName: fileMetadata.name,
         error: error.message,
@@ -271,7 +281,7 @@ async function handleDownload(event, payload) {
     }
   }
 
-  notifyClients({
+  await notifyClients({
     type: "DOWNLOAD_BATCH_COMPLETE",
     successCount,
     failedFiles,
@@ -288,7 +298,7 @@ async function handleDownload(event, payload) {
  */
 async function handleStateSync(event, payload) {
   console.log("[SW] State sync requested", payload);
-  notifyClients({
+  await notifyClients({
     type: "STATE_SYNCED",
     state: payload,
   });
@@ -298,9 +308,14 @@ async function handleStateSync(event, payload) {
  * Notify all clients of updates
  */
 function notifyClients(message) {
-  self.clients.matchAll().then((clients) => {
+  console.log("[SW] Notifying clients with message:", message.type);
+  return self.clients.matchAll().then((clients) => {
+    console.log(`[SW] Found ${clients.length} client(s)`);
     clients.forEach((client) => {
+      console.log(`[SW] Sending message to client:`, message.type);
       client.postMessage(message);
     });
+  }).catch((error) => {
+    console.error("[SW] Error notifying clients:", error);
   });
 }

@@ -1,243 +1,304 @@
 # API Integration Guide
 
-This document outlines the API endpoints required for the directory-monitor-poc to function properly.
+This document describes the actual API contracts used by the current version of the project. It reflects the current backend implementation in [backend/server.js](backend/server.js), [backend/routes/upload.js](backend/routes/upload.js), [backend/routes/download.js](backend/routes/download.js), and the frontend helpers in [src/services/api.js](src/services/api.js).
+
+---
+
+## Overview
+
+The app currently uses a local Express backend on port 3000 and a browser frontend served by Vite on port 5173.
+
+The core flow is:
+
+- frontend watches a source folder in the browser
+- pending files are queued in React state
+- the Service Worker sends upload requests in the background
+- backend writes files into the destination folder
+- backend exposes available files through download routes
+- the browser listens to a WebSocket for the file list from the destination
+
+---
 
 ## Configuration
 
-API endpoints are configured in `src/config.js`. Update these values to match your backend:
+The current backend config is stored in [backend/config.js](backend/config.js), not in a frontend `src/config.js` file.
 
-```javascript
+```js
 export const API_CONFIG = {
-  UPLOAD_ENDPOINT: "http://localhost:3000/api/upload",
-  DOWNLOAD_ENDPOINT: "http://localhost:3000/api/download",
+  PORT: process.env.PORT || 3000,
+  DEFAULT_UPLOAD_DIR: "C:\\React Apps\\test_destination",
+  DEFAULT_DOWNLOAD_SOURCE_DIR: "C:\\React Apps\\test_destination",
+  CORS_OPTIONS: {
+    origin: "http://localhost:5173",
+    methods: ["GET", "POST"],
+    credentials: true,
+  },
+};
+```
+
+The frontend helper config is in [src/services/api.js](src/services/api.js):
+
+```js
+export const API_CONFIG = {
+  UPLOAD_ENDPOINT: "http://localhost:3000/api/upload_to_destination",
+  DOWNLOAD_ENDPOINT: "http://localhost:3000/api/download_to_staging",
   HEALTH_CHECK_ENDPOINT: "http://localhost:3000/api/health",
   REQUEST_TIMEOUT: 30000,
   MAX_RETRIES: 5,
+  RETRY_DELAY: 1000,
 };
 ```
 
 ---
 
-## Upload Endpoint
+## Backend endpoints
 
-### `POST /api/upload`
+### Health check
 
-Receives files from the application and stores them.
+#### `GET /api/health`
 
-#### Request
+Returns the server status.
 
-- **Method**: `POST`
-- **Content-Type**: `multipart/form-data`
-- **Timeout**: 30 seconds (configurable)
+Response:
 
-#### Form Data Fields
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `file` | File | The actual file blob/object |
-| `filePath` | string | The original file path (e.g., `folder/subfolder/file.txt`) |
-| `fileName` | string | The file name (e.g., `file.txt`) |
-| `fileSize` | number | File size in bytes |
-| `lastModified` | number | Timestamp of last modification (Unix ms) |
-
-#### Response
-
-**Success (200 OK)**
-```json
-{
-  "success": true,
-  "message": "File uploaded successfully",
-  "fileId": "unique-file-id-123"
-}
-```
-
-**Error (4xx/5xx)**
-```json
-{
-  "success": false,
-  "message": "Error description"
-}
-```
-
-#### Example (Node.js Express)
-
-```javascript
-app.post('/api/upload', upload.single('file'), async (req, res) => {
-  try {
-    const { filePath, fileName, fileSize, lastModified } = req.body;
-    const file = req.file;
-
-    // Process upload
-    console.log(`Uploading: ${filePath}`);
-    console.log(`Size: ${fileSize} bytes`);
-    
-    // Save file, store metadata, etc.
-    
-    res.json({
-      success: true,
-      message: "File uploaded successfully",
-      fileId: generateUniqueId()
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
-  }
-});
-```
-
----
-
-## Download Endpoint
-
-### `GET /api/download/:fileId`
-
-Or the app provides a `downloadLink` in WebSocket metadata with full URL.
-
-#### Request
-
-- **Method**: `GET`
-- **Timeout**: 30 seconds (configurable)
-
-#### Response
-
-- **Content-Type**: `application/octet-stream` (or appropriate MIME type)
-- **Body**: File binary data (blob)
-- **Status**: 200 on success, 4xx/5xx on error
-
-#### Example (Node.js Express)
-
-```javascript
-app.get('/api/download/:fileId', async (req, res) => {
-  try {
-    const { fileId } = req.params;
-
-    // Retrieve file from storage
-    const fileData = await getFileFromStorage(fileId);
-    
-    if (!fileData) {
-      return res.status(404).json({ 
-        error: 'File not found' 
-      });
-    }
-
-    res.set({
-      'Content-Type': 'application/octet-stream',
-      'Content-Disposition': `attachment; filename="${fileData.fileName}"`,
-      'Content-Length': fileData.size
-    });
-
-    res.send(fileData.buffer);
-  } catch (error) {
-    res.status(500).json({ 
-      error: error.message 
-    });
-  }
-});
-```
-
----
-
-## WebSocket Metadata Format
-
-The app connects to `ws://localhost:8080` (configurable in App.jsx) to receive file metadata for downloads.
-
-### Message Format
-
-The WebSocket should send file metadata as JSON:
-
-**Single File**
-```json
-{
-  "name": "document.pdf",
-  "downloadLink": "http://localhost:3000/api/download/file-123",
-  "fileSize": 2097152
-}
-```
-
-**Multiple Files (Array)**
-```json
-[
-  {
-    "name": "file1.txt",
-    "downloadLink": "http://localhost:3000/api/download/file-1",
-    "fileSize": 1024
-  },
-  {
-    "name": "file2.pdf",
-    "downloadLink": "http://localhost:3000/api/download/file-2",
-    "fileSize": 2048
-  }
-]
-```
-
-#### Fields
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `name` | string | File name |
-| `downloadLink` | string | Full URL to download the file |
-| `fileSize` | number | File size in bytes |
-
----
-
-## Health Check Endpoint (Optional)
-
-### `GET /api/health`
-
-Used to verify the backend is running.
-
-#### Response
-
-**Success (200 OK)**
 ```json
 {
   "status": "ok"
 }
 ```
 
----
-
-## Error Handling
-
-The app handles these error scenarios:
-
-1. **Timeout** - If request exceeds 30 seconds, it's aborted
-2. **Network Error** - Retries up to 5 times with backoff
-3. **HTTP Error** - Non-2xx status codes trigger retry logic
-4. **Malformed Response** - Falls back gracefully
+Implemented in [backend/routes/health.js](backend/routes/health.js).
 
 ---
 
-## CORS Requirements
+### Upload files to destination
 
-Ensure your backend allows CORS requests from the app domain:
+#### `POST /api/upload_to_destination`
 
-```javascript
-app.use(cors({
-  origin: "http://localhost:5173", // Adjust to your app URL
-  methods: ["GET", "POST"],
-  credentials: true
-}));
+This endpoint accepts a single uploaded file in multipart form data and writes it to the configured destination folder.
+
+Request fields:
+
+- `file` — the uploaded file blob
+- `filePath` — the original path from the browser
+- `fileName` — file name
+- `fileSize` — file size in bytes
+- `lastModified` — timestamp
+
+Implemented in [backend/routes/upload.js](backend/routes/upload.js).
+
+Behavior:
+
+- resolves a destination path
+- creates the target directory if it does not exist
+- writes the file to disk with `fs.writeFileSync()`
+- stores metadata in an in-memory `Map` for later file listing
+- returns a JSON response with `success`, `message`, and `fileId`
+
+Success response:
+
+```json
+{
+  "success": true,
+  "message": "File uploaded successfully",
+  "fileId": "<uuid>"
+}
+```
+
+Error response:
+
+```json
+{
+  "success": false,
+  "message": "<error details>"
+}
 ```
 
 ---
 
-## Testing the Integration
+### List uploaded metadata
 
-1. Update `src/config.js` with your backend URLs
-2. Start your backend server
-3. Run the app: `npm run dev`
-4. Select a folder to monitor
-5. Check browser console for logs
-6. Upload/download operations should now use real API calls
+#### `GET /api/files`
+
+Returns metadata for files currently stored in the in-memory store.
+
+Example response:
+
+```json
+[
+  {
+    "fileId": "uuid",
+    "originalName": "example.txt",
+    "storagePath": "C:\\React Apps\\test_destination\\example.txt",
+    "filePath": "folder/example.txt",
+    "fileSize": 1234,
+    "lastModified": 1720000000000,
+    "uploadedAt": "2026-09-02T00:00:00.000Z"
+  }
+]
+```
 
 ---
 
-## Debugging
+### List files available for download
 
-Enable logging in the Service Worker by checking the browser's:
-- **Application** tab → Service Workers
-- **Console** tab for "[SW]" prefixed logs
-- **Network** tab to see actual API requests
+#### `GET /api/download_to_staging-files`
+
+This reads the destination directory and returns a list of file metadata, including download links.
+
+Example response:
+
+```json
+[
+  {
+    "name": "example.txt",
+    "fileSize": 1234,
+    "lastModified": 1720000000000,
+    "downloadLink": "http://localhost:3000/api/download_to_staging-from-disk/example.txt"
+  }
+]
+```
+
+This route is implemented in [backend/routes/download.js](backend/routes/download.js).
+
+---
+
+### Download a file from disk
+
+#### `GET /api/download_to_staging-from-disk/:fileName`
+
+Streams a file from the destination folder to the client.
+
+Response headers include:
+
+- `Content-Type: application/octet-stream`
+- `Content-Disposition: attachment; filename="..."`
+- `Content-Length: ...`
+
+This route also blocks directory traversal attempts by validating the resolved path stays within the configured directory.
+
+---
+
+## WebSocket contract
+
+The backend starts a WebSocket server on `ws://localhost:3000` in [backend/server.js](backend/server.js).
+
+When a client connects, the server immediately sends:
+
+```json
+{
+  "type": "file_list",
+  "files": [
+    {
+      "name": "example.txt",
+      "fileSize": 1234,
+      "downloadLink": "http://localhost:3000/api/download_to_staging-from-disk/example.txt"
+    }
+  ]
+}
+```
+
+The frontend receives this in [src/services/websocket.js](src/services/websocket.js). Its `onmessage` handler parses JSON and forwards it as:
+
+```js
+{
+  type: "message",
+  data: {
+    type: "file_list",
+    files: [...] 
+  }
+}
+```
+
+This is how the app learns which files are currently available for download.
+
+---
+
+## Frontend upload flow
+
+The main upload helper is in [src/services/api.js](src/services/api.js):
+
+```js
+export async function uploadFile(file, filePath) {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("filePath", filePath);
+  formData.append("fileName", file.name);
+  formData.append("fileSize", file.size);
+  formData.append("lastModified", file.lastModified);
+
+  const response = await fetch("http://localhost:3000/api/upload_to_destination", {
+    method: "POST",
+    body: formData,
+  });
+}
+```
+
+This is the actual upload path used by the Service Worker background upload flow.
+
+---
+
+## Frontend Service Worker messages
+
+The browser app sends commands to the active Service Worker, and the Service Worker replies with messages back to the UI. The app listens for message events in [src/components/App.jsx](src/components/App.jsx).
+
+Examples of message types:
+
+- `UPLOAD_SUCCESS`
+- `UPLOAD_FAILED`
+- `UPLOAD_BATCH_COMPLETE`
+- `DOWNLOAD_SUCCESS`
+- `DOWNLOAD_FAILED`
+- `DOWNLOAD_BATCH_COMPLETE`
+- `STATE_SYNCED`
+
+The app uses these messages to update the queue and switch the upload/download state.
+
+---
+
+## CORS
+
+The backend enables CORS for the Vite frontend origin:
+
+```js
+origin: "http://localhost:5173"
+```
+
+This is consistent with the current app setup and is required for the browser frontend to reach the Express API.
+
+---
+
+## Error handling
+
+The app currently handles the following failure cases:
+
+- request timeout via `AbortController`
+- HTTP error responses from the backend
+- retry logic for upload/download attempts up to `MAX_RETRIES`
+- WebSocket reconnect retries with exponential backoff
+- file-system path safety checks for download access
+
+---
+
+## Notes
+
+- This project is a prototype, not a production-grade file sync platform.
+- The backend currently uses an in-memory `Map` for uploaded metadata, so file metadata is not persistently stored across backend restarts.
+- The destination directory is currently configured as a local folder on disk and is not yet abstracted behind a database or cloud storage layer.
+- The Service Worker must be served from the public root as `/sw.js` for browser registration to work.
+
+---
+
+## Quick validation checklist
+
+Use this checklist when verifying integration:
+
+1. Backend running on `http://localhost:3000`
+2. Frontend running on `http://localhost:5173`
+3. `GET /api/health` returns `{ "status": "ok" }`
+4. Upload flow writes file into the configured destination folder
+5. WebSocket emits file list data after destination changes
+6. Download route returns the file bytes correctly
+7. Service Worker message handlers update the UI queue state
+
+This guide should be treated as the current contract for the project as implemented today.

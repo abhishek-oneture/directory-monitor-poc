@@ -1,4 +1,4 @@
-import { getDirectorySnapshot } from "./fileSystem";
+import { getDirectorySnapshot } from "../services/filesystem.js";
 
 export function compareSnapshots(
   previousSnapshot,
