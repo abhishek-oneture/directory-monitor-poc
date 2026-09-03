@@ -81,6 +81,13 @@ ul {
   padding-left: 20px;
 }
 
+.progress-bar {
+  width: 200px;
+  height: 10px;
+  margin-left: 10px;
+  vertical-align: middle;
+}
+
 li {
   word-break: break-word;
 }

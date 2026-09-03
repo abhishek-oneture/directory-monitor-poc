@@ -35,7 +35,7 @@ The React app is the orchestration layer. It is responsible for:
 
 ### Backend
 
-The Express server exposes a small API for:
+The Express server exposes a small API for client side simulation:
 
 - health checks
 - file uploads to the destination
@@ -257,6 +257,52 @@ A normal user flow looks like this:
 7. The backend writes those files into the destination directory.
 8. The frontend receives success events and clears the queue.
 9. A later WebSocket update can expose those files as downloadable from the destination side.
+
+---
+
+## Recent changes
+
+Two specs have been implemented on top of the base architecture described above. Full requirements/design docs live under `.kiro/specs/`.
+
+### 1. Monitor refresh detection fix (`.kiro/specs/monitor-refresh-detection-fix`)
+
+**Problem:** After a page refresh, the app restored `isMonitoring = true` from IndexedDB and showed a "Monitoring" status, but it never re-acquired a `FileSystemDirectoryHandle` or restarted the polling loop. The UI claimed detection was active while nothing was actually being watched.
+
+**Fix:**
+
+- `src/services/database.js` gained `saveDirectoryHandle` / `getDirectoryHandle` / `clearDirectoryHandle`, which persist the actual `FileSystemDirectoryHandle` (not a path string) under its own IndexedDB key, separate from the JSON-serializable app-state blob.
+- `src/services/filesystem.js` gained two permission helpers:
+  - `verifyDirectoryPermission(handle)` — wraps `handle.queryPermission({ mode: "read" })`. Safe to call silently on mount.
+  - `requestDirectoryPermission(handle)` — wraps `handle.requestPermission({ mode: "read" })`. Must be called from a user gesture (e.g. a button click), since browsers block silent permission prompts.
+- `src/components/App.jsx` now redefines `isMonitoring` to mean "the polling loop is actually running against a permission-verified handle" — it is never set speculatively from persisted state alone.
+  - On mount, if `isMonitoring` was persisted as `true`, the app calls `getDirectoryHandle()` and, if found, `verifyDirectoryPermission()`. A `"granted"` result auto-resumes monitoring via a new shared `beginMonitoring(dirHandle)` helper. Otherwise the app enters a new **"Needs Reconfirmation"** status (distinct from both "Monitoring" and "Stopped") and shows a "Resume Monitoring" button.
+  - `handleResumeMonitoring` requests permission on the pending handle (or falls back to the folder picker if no handle was ever persisted).
+  - The status UI is now a three-way branch: **Monitoring** / **Needs Reconfirmation** / **Stopped**, instead of the old binary Monitoring/Stopped toggle.
+  - Upload/download controls stay disabled during "Needs Reconfirmation", since no real monitoring is active.
+
+First-time folder selection, manual "Stop Monitoring", and live file-change detection via `compareSnapshots` are unchanged.
+
+### 2. Upload queue batch + progress (`.kiro/specs/upload-queue-batch-progress`)
+
+**Problem:** The upload queue rendered a single flat list of pending files with no distinction between files already handed off to the Service Worker and files still waiting, and no upload progress feedback.
+
+**Fix:**
+
+- `src/components/App.jsx` splits the queue into two sections:
+  - **Current Batch** — files already sent to the Service Worker via `UPLOAD_FILES`, tracked in new `currentBatch` state (and `currentBatchRef` for synchronous guarding). Sending a new batch is suppressed while one is already in flight.
+  - **Next Batch** — a derived (not stored) value computed by `computeNextBatch(pendingFiles, currentBatch, MAX_BATCH_SIZE)`, which filters `pendingFiles` down to what isn't already in the current batch, runs it through the existing `selectBatchWithinSizeLimit`, and sorts by path for stable display.
+  - `handleUploadBatchComplete` now also strips `permanentlyFailedFiles` out of `pendingFiles` (previously only successful files were removed, so permanently-failed files lingered forever and could resurface in the Next Batch). Permanently-failed paths are tracked in a new `permanentlyFailedPaths` set and shown in a standalone "Permanently Failed" list.
+- A per-file progress indicator was added via a new `UPLOAD_PROGRESS` Service Worker message and `uploadProgress` state (`Map<filePath, {bytesTransferred, totalBytes}>`), rendered as a `<progress>` bar in the Current Batch list.
+  - **Implementation note:** an earlier version of this feature switched the Service Worker's upload transport from `fetch()` to `XMLHttpRequest` to get continuous, byte-level progress via `xhr.upload.onprogress`. That shipped and broke every upload with `ReferenceError: XMLHttpRequest is not defined` — `XMLHttpRequest` is a Web Worker API and is not available in the Service Worker global scope. The fix reverted `public/sw.js`'s `uploadFile()` back to `fetch()`. As a result, progress is only reported twice per file: 0% right before the upload starts, and 100% right after it completes successfully. There's no intermediate progress tick — the progress bar jumps from 0% to 100% rather than animating continuously. Getting true continuous progress would require moving the upload transport out of the Service Worker (e.g. to the main thread or a dedicated Worker where `XMLHttpRequest` is available), which is out of scope for now.
+  - No `UPLOAD_PROGRESS` message is sent on failure/timeout, so a failed file's progress bar simply disappears from the Current Batch and resets to 0% if it's re-sent in a later batch.
+
+### Test infrastructure
+
+Both specs added test coverage under `tests/` using Vitest + jsdom + `@testing-library/react` + `fast-check` (property-based testing), which are now dev dependencies. Run tests with:
+
+```bash
+npm run test
+```
 
 ---
 

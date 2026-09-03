@@ -55,6 +55,24 @@ function selectBatchWithinSizeLimit(items, maxTotalSize, sizeKey = "size") {
   return batch;
 }
 
+/**
+ * Computes the "Next Batch" - the batch that would be sent if a new upload
+ * started right now - from the pending files that are not already part of
+ * the in-flight Current Batch, sorted by path for stable, deterministic display.
+ */
+function computeNextBatch(pendingFiles, currentBatch, maxTotalSize) {
+  const currentPaths = new Set(currentBatch.map((f) => f.path));
+  const waiting = pendingFiles.filter((f) => !currentPaths.has(f.path));
+  const batch = selectBatchWithinSizeLimit(waiting, maxTotalSize, "size");
+  return [...batch].sort((a, b) => a.path.localeCompare(b.path));
+}
+
+/** Computes the displayed upload percentage for a file's progress entry. */
+function computeUploadPercent(bytesTransferred, totalBytes) {
+  if (!totalBytes) return 100;
+  return Math.round((bytesTransferred / totalBytes) * 100);
+}
+
 /** Sends a message to the active Service Worker, if available. */
 function postToServiceWorker(swRegistration, type, payload) {
   if (!swRegistration?.active) return false;
@@ -80,6 +98,9 @@ function App() {
   const [isAutomaticUpload, setIsAutomaticUpload] = useState(false);
   const [retryCount, setRetryCount] = useState(new Map());
   const [uploadedFilesPaths, setUploadedFilesPaths] = useState(new Set());
+  const [currentBatch, setCurrentBatch] = useState([]);
+  const [uploadProgress, setUploadProgress] = useState(new Map());
+  const [permanentlyFailedPaths, setPermanentlyFailedPaths] = useState(new Set());
 
   const [downloadQueue, setDownloadQueue] = useState([]);
   const [isDownloading, setIsDownloading] = useState(false);
@@ -94,6 +115,7 @@ function App() {
   const pendingFilesRef = useRef([]);
   const retryCountRef = useRef(new Map());
   const manualUploadRequestedRef = useRef(false);
+  const currentBatchRef = useRef([]);
 
   // ---- Monitoring start-up helper (shared by mount-resume and select-folder) ----
   const beginMonitoring = async (dirHandle) => {
@@ -225,12 +247,31 @@ function App() {
     const handleUploadBatchComplete = (message) => {
       console.log("[SW Handler] Upload batch complete -", message);
 
+      const permanentlyFailedFilePaths = (message.permanentlyFailedFiles || []).map(
+        (f) => f.path
+      );
+
+      // Remove both successful and permanently-failed files from pendingFiles.
+      // (Permanently-failed files must not linger in the queue or resurface
+      // in the Next Batch.)
       const remainingFiles = pendingFilesRef.current.filter(
-        (f) => !message.successfulFilePaths.includes(f.path)
+        (f) =>
+          !message.successfulFilePaths.includes(f.path) &&
+          !permanentlyFailedFilePaths.includes(f.path)
       );
 
       pendingFilesRef.current = remainingFiles;
       setPendingFiles(remainingFiles);
+
+      if (permanentlyFailedFilePaths.length > 0) {
+        setPermanentlyFailedPaths(
+          (prev) => addToSet(prev, permanentlyFailedFilePaths)
+        );
+      }
+
+      // The batch that was in flight is now resolved; clear it.
+      currentBatchRef.current = [];
+      setCurrentBatch([]);
 
       const nextRetryCount = new Map(Object.entries(message.retryCount || {}));
       retryCountRef.current = nextRetryCount;
@@ -249,6 +290,17 @@ function App() {
       }
     };
 
+    const handleUploadProgress = (message) => {
+      setUploadProgress((prev) => {
+        const next = new Map(prev);
+        next.set(message.filePath, {
+          bytesTransferred: message.bytesTransferred,
+          totalBytes: message.totalBytes,
+        });
+        return next;
+      });
+    };
+
     const handleDownloadBatchComplete = (message) => {
       console.log("[SW Handler] Download batch complete -", message);
       const downloadedNames = message.downloadedFiles.map((f) => f.name);
@@ -264,6 +316,7 @@ function App() {
     const SW_MESSAGE_HANDLERS = {
       UPLOAD_SUCCESS: handleUploadSuccess,
       UPLOAD_BATCH_COMPLETE: handleUploadBatchComplete,
+      UPLOAD_PROGRESS: handleUploadProgress,
       DOWNLOAD_SUCCESS: (message) => console.log("[SW Handler] Download success -", message.fileName),
       DOWNLOAD_BATCH_COMPLETE: handleDownloadBatchComplete,
       BACKGROUND_FETCH_COMPLETE: (message) =>
@@ -415,6 +468,11 @@ function App() {
 
   /** Sends the next batch of pending files (within MAX_BATCH_SIZE) to the Service Worker. */
   const uploadNextBatch = () => {
+    // Guard: never send a new batch while one is already in flight.
+    if (currentBatchRef.current.length > 0) {
+      return;
+    }
+
     const currentPendingFiles = pendingFilesRef.current;
     const batch = selectBatchWithinSizeLimit(
       currentPendingFiles,
@@ -436,6 +494,19 @@ function App() {
       return;
     }
 
+    // Classify this batch as the Current Batch, and seed each file's
+    // progress entry at 0 bytes transferred (whether uploading for the
+    // first time or being re-sent after a previous failure).
+    currentBatchRef.current = batch;
+    setCurrentBatch(batch);
+    setUploadProgress((prev) => {
+      const next = new Map(prev);
+      for (const file of batch) {
+        next.set(file.path, { bytesTransferred: 0, totalBytes: file.size });
+      }
+      return next;
+    });
+
     const success = postToServiceWorker(swRef.current, "UPLOAD_FILES", {
       filesToUpload: batch,
       retryCount: Object.fromEntries(retryCountRef.current),
@@ -444,6 +515,8 @@ function App() {
     if (!success) {
       console.error("[App] Failed to post message to Service Worker");
       alert("Failed to communicate with Service Worker");
+      currentBatchRef.current = [];
+      setCurrentBatch([]);
       manualUploadRequestedRef.current = false;
       setIsUploading(false);
     }
@@ -479,6 +552,7 @@ function App() {
     confirmThen("Clear all pending uploads?", () => {
       setPendingFiles([]);
       setRetryCount(new Map());
+      setPermanentlyFailedPaths(new Set());
     });
   };
 
@@ -488,6 +562,8 @@ function App() {
       setDownloadRetryCount(new Map());
     });
   };
+
+  const nextBatch = computeNextBatch(pendingFiles, currentBatch, MAX_BATCH_SIZE);
 
   return (
     <div className="container">
@@ -564,17 +640,72 @@ function App() {
       </div>
 
       <div className="changes">
-        <h2>Next Batch (newly added)</h2>
+        <h2>Upload Queue</h2>
 
-        {pendingFiles.length === 0 ? (
-          <p>No files waiting for upload.</p>
-        ) : (
-          <div className="change-card">
-            <ul>
-              {pendingFiles.map((file) => (
-                <li key={file.path}>{file.path}</li>
-              ))}
-            </ul>
+        <div className="changes">
+          <h3>Current Batch</h3>
+
+          {currentBatch.length === 0 ? (
+            <p>No files are currently uploading.</p>
+          ) : (
+            <div className="change-card">
+              <ul>
+                {currentBatch.map((file) => {
+                  const progress =
+                    uploadProgress.get(file.path) || {
+                      bytesTransferred: 0,
+                      totalBytes: file.size,
+                    };
+                  const percent = computeUploadPercent(
+                    progress.bytesTransferred,
+                    progress.totalBytes
+                  );
+                  return (
+                    <li key={file.path}>
+                      {file.path}
+                      <progress
+                        className="progress-bar"
+                        value={percent}
+                        max={100}
+                        aria-label={`${percent}% uploaded`}
+                      >
+                        {percent}%
+                      </progress>{" "}
+                      {percent}%
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+        </div>
+
+        <div className="changes">
+          <h3>Next Batch</h3>
+
+          {nextBatch.length === 0 ? (
+            <p>No files are queued for the next batch.</p>
+          ) : (
+            <div className="change-card">
+              <ul>
+                {nextBatch.map((file) => (
+                  <li key={file.path}>{file.path}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+
+        {permanentlyFailedPaths.size > 0 && (
+          <div className="changes">
+            <h3>Permanently Failed</h3>
+            <div className="change-card">
+              <ul>
+                {Array.from(permanentlyFailedPaths).map((path) => (
+                  <li key={path}>{path}</li>
+                ))}
+              </ul>
+            </div>
           </div>
         )}
       </div>

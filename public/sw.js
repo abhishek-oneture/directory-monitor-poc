@@ -12,9 +12,15 @@ const API_CONFIG = {
 };
 
 /**
- * Upload a single file to the server
+ * Upload a single file to the server.
+ *
+ * NOTE: XMLHttpRequest is not available in the Service Worker global
+ * scope (it is a Web Worker API, explicitly excluded from Service
+ * Workers), so fetch() is used here. fetch() does not expose byte-level
+ * upload progress, so only a start (0%) and completion (100%) tick can
+ * be reported via onProgress - there is no intermediate progress signal.
  */
-async function uploadFile(file, filePath) {
+async function uploadFile(file, filePath, onProgress) {
   const formData = new FormData();
   formData.append("file", file);
   formData.append("filePath", filePath);
@@ -45,6 +51,9 @@ async function uploadFile(file, filePath) {
     }
 
     const result = await response.json();
+
+    if (onProgress) onProgress(file.size, file.size);
+
     return {
       success: true,
       message: "File uploaded successfully",
@@ -169,8 +178,25 @@ async function handleUpload(event, payload) {
         `[SW] Uploading file: ${file.path} (attempt ${fileRetries + 1}/${MAX_RETRIES})`
       );
 
-      // Use actual API call to upload file
-      await uploadFile(file.file, file.path);
+      const totalBytes = file.file.size;
+
+      // Report the start of this file's upload at 0 bytes transferred.
+      await notifyClients({
+        type: "UPLOAD_PROGRESS",
+        filePath: file.path,
+        bytesTransferred: 0,
+        totalBytes,
+      });
+
+      // Use actual API call to upload file, relaying start/completion progress.
+      await uploadFile(file.file, file.path, (bytesTransferred, reportedTotal) => {
+        notifyClients({
+          type: "UPLOAD_PROGRESS",
+          filePath: file.path,
+          bytesTransferred,
+          totalBytes: reportedTotal || totalBytes,
+        });
+      });
 
       successCount++;
       successfulFilePaths.push(file.path);
