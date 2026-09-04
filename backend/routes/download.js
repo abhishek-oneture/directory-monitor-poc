@@ -1,11 +1,14 @@
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
+import { API_CONFIG } from '../config.js';
 
 const router = express.Router();
 
-// Default Downloads directory for auto-download
-const DEFAULT_DOWNLOAD_SOURCE_DIR = "C:\\React Apps\\test_destination";
+// Downloads directory for auto-download - shared with server.js's
+// getDownloadFilesFromDisk so the route serves from the same directory the
+// file list was built from.
+const DEFAULT_DOWNLOAD_SOURCE_DIR = API_CONFIG.DEFAULT_DOWNLOAD_SOURCE_DIR;
 
 /**
  * GET /api/download_to_staging/:fileId

@@ -1,0 +1,125 @@
+
+> directory-monitor-poc@0.0.0 lint
+> eslint .
+
+
+C:\React Apps\directory-monitor-poc\backend\config.js
+  4:9  error  'process' is not defined  no-undef
+
+C:\React Apps\directory-monitor-poc\backend\routes\download.js
+  19:13  error  'fileId' is assigned a value but never used  no-unused-vars
+
+C:\React Apps\directory-monitor-poc\backend\routes\upload.js
+  9:7  error  '__dirname' is assigned a value but never used  no-unused-vars
+
+C:\React Apps\directory-monitor-poc\backend\server.js
+  19:7   error  '__dirname' is assigned a value but never used     no-unused-vars
+  35:7   error  'fileStore' is assigned a value but never used     no-unused-vars
+  82:10  error  'broadcastFileMetadata' is defined but never used  no-unused-vars
+
+C:\React Apps\directory-monitor-poc\public\sw.js
+   66:7   error  There is no `cause` attached to the symptom error being thrown  preserve-caught-error
+  103:7   error  There is no `cause` attached to the symptom error being thrown  preserve-caught-error
+  110:35  error  'event' is defined but never used                               no-unused-vars
+
+C:\React Apps\directory-monitor-poc\src\components\App.jsx
+  100:10  error    'uploadedFilesPaths' is assigned a value but never used                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                no-unused-vars
+  109:10  error    'currentDownloadBatch' is assigned a value but never used                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              no-unused-vars
+  304:9   error    Error: Cannot access variable before it is declared
+
+`uploadNextBatch` is accessed before it is declared, which prevents the earlier access from updating when this value changes over time.
+
+  302 |         manualUploadRequestedRef.current = true;
+  303 |         setIsUploading(true);
+> 304 |         uploadNextBatch();
+      |         ^^^^^^^^^^^^^^^ `uploadNextBatch` accessed before it is declared
+  305 |       } else if (!remainingFiles.length) {
+  306 |         manualUploadRequestedRef.current = false;
+  307 |       }
+
+  548 |
+  549 |   /** Sends the next batch of pending files (within MAX_BATCH_SIZE) to the Service Worker. */
+> 550 |   const uploadNextBatch = () => {
+      |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+> 551 |     // Guard: never send a new batch while one is already in flight.
+      | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+> 552 |     if (currentBatchRef.current.length > 0) {
+      …
+      | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+> 602 |     }
+      | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+> 603 |   };
+      | ^^^^^ `uploadNextBatch` is declared here
+  604 |
+  605 |   // Auto-upload effect
+  606 |   useEffect(() => {                                                                                     react-hooks/immutability
+  366:9   error    Error: Cannot access variable before it is declared
+
+`downloadNextBatch` is accessed before it is declared, which prevents the earlier access from updating when this value changes over time.
+
+  364 |
+  365 |       if (remainingDownloads.length > 0 && isAutomaticDownloadRef.current) {
+> 366 |         downloadNextBatch();
+      |         ^^^^^^^^^^^^^^^^^ `downloadNextBatch` accessed before it is declared
+  367 |       } else {
+  368 |         setIsDownloading(false);
+  369 |       }
+
+  507 |
+  508 |   /** Sends the next size-bounded batch (within MAX_BATCH_SIZE) of downloadQueue items to the Service Worker / Background Fetch. */
+> 509 |   const downloadNextBatch = () => {
+      |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+> 510 |     // Guard: never send a new batch while one is already in flight.
+      | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+> 511 |     if (currentDownloadBatchRef.current.length > 0) {
+      …
+      | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+> 536 |     performDownload();
+      | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+> 537 |   };
+      | ^^^^^ `downloadNextBatch` is declared here
+  538 |
+  539 |   // Auto-download effect (Background Fetch, falling back to Service Worker)
+  540 |   useEffect(() => {  react-hooks/immutability
+  410:6   warning  React Hook useEffect has missing dependencies: 'downloadNextBatch' and 'isAutomaticUpload'. Either include them or remove the dependency array                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         react-hooks/exhaustive-deps
+  543:5   error    Error: Calling setState synchronously within an effect can trigger cascading renders
+
+Effects are intended to synchronize state between React and external systems such as manually updating the DOM, state management libraries, or other platform APIs. In general, the body of an effect should do one or both of the following:
+* Update external systems with the latest state from React.
+* Subscribe for updates from some external system, calling setState in a callback function when external state changes.
+
+Calling setState synchronously within an effect body causes cascading renders that can hurt performance, and is not recommended. (https://react.dev/learn/you-might-not-need-an-effect).
+
+  541 |     if (!isAutomaticDownload || !downloadQueue.length || isDownloading) return;
+  542 |
+> 543 |     setIsDownloading(true);
+      |     ^^^^^^^^^^^^^^^^ Avoid calling setState() directly within an effect
+  544 |     downloadNextBatch();
+  545 |   }, [isAutomaticDownload, downloadQueue, isDownloading, downloadRetryCount]);
+  546 |                                                                                                                                                                                                                                                                                                 react-hooks/set-state-in-effect
+  545:6   warning  React Hook useEffect has a missing dependency: 'downloadNextBatch'. Either include it or remove the dependency array                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   react-hooks/exhaustive-deps
+  609:5   error    Error: Calling setState synchronously within an effect can trigger cascading renders
+
+Effects are intended to synchronize state between React and external systems such as manually updating the DOM, state management libraries, or other platform APIs. In general, the body of an effect should do one or both of the following:
+* Update external systems with the latest state from React.
+* Subscribe for updates from some external system, calling setState in a callback function when external state changes.
+
+Calling setState synchronously within an effect body causes cascading renders that can hurt performance, and is not recommended. (https://react.dev/learn/you-might-not-need-an-effect).
+
+  607 |     if (!isAutomaticUpload || !pendingFiles.length || isUploading) return;
+  608 |
+> 609 |     setIsUploading(true);
+      |     ^^^^^^^^^^^^^^ Avoid calling setState() directly within an effect
+  610 |     uploadNextBatch();
+  611 |   }, [isAutomaticUpload, pendingFiles, isUploading, retryCount]);
+  612 |                                                                                                                                                                                                                                                                                                                         react-hooks/set-state-in-effect
+
+C:\React Apps\directory-monitor-poc\src\services\api.js
+   67:7  error  There is no `cause` attached to the symptom error being thrown  preserve-caught-error
+  106:7  error  There is no `cause` attached to the symptom error being thrown  preserve-caught-error
+
+C:\React Apps\directory-monitor-poc\tests\database.test.js
+  79:15  error  'storeNames' is defined but never used  no-unused-vars
+
+✖ 20 problems (18 errors, 2 warnings)
+

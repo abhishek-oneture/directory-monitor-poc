@@ -16,8 +16,23 @@ export async function getDirectorySnapshot(dirHandle) {
   return snapshot;
 }
 
+/**
+ * Returns true for transient files that should never be treated as real
+ * directory contents. The File System Access API writes via a temporary
+ * ".crswap" swap file (created by createWritable() and renamed to the final
+ * name on close()); if monitoring scans the folder mid-write, that swap file
+ * would otherwise be picked up as a new file and queued for upload.
+ */
+function isTransientFile(name) {
+  return name.endsWith(".crswap");
+}
+
 async function scanDirectory(dirHandle, currentPath, snapshot) {
   for await (const [name, handle] of dirHandle.entries()) {
+    if (isTransientFile(name)) {
+      continue;
+    }
+
     const fullPath = currentPath
       ? `${currentPath}/${name}`
       : name;

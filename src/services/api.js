@@ -15,7 +15,7 @@ export const API_CONFIG = {
   
   // Retry configuration
   MAX_RETRIES: 5,
-  RETRY_DELAY: 1000, // ms
+  RETRY_DELAY: 3000, // ms
 };
 
 /**

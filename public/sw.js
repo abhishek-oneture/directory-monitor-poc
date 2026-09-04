@@ -8,7 +8,7 @@ const API_CONFIG = {
   UPLOAD_ENDPOINT: "http://localhost:3000/api/upload_to_destination",
   DOWNLOAD_ENDPOINT: "http://localhost:3000/api/download_to_staging",
   REQUEST_TIMEOUT: 30000,
-  MAX_RETRIES: 5,
+  MAX_RETRIES: 3,
 };
 
 /**
@@ -138,12 +138,17 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("message", (event) => {
   const { type, payload } = event.data;
 
+  // Wrap the async work in event.waitUntil so the browser keeps this
+  // Service Worker alive until the upload/download actually finishes.
+  // Without this, the SW can be terminated while a fetch is still in
+  // flight, leaving the request stuck in "pending" forever and the batch
+  // never completing (no *_BATCH_COMPLETE message is ever sent).
   if (type === "UPLOAD_FILES") {
-    handleUpload(event, payload);
+    event.waitUntil(handleUpload(event, payload));
   } else if (type === "DOWNLOAD_FILES") {
-    handleDownload(event, payload);
+    event.waitUntil(handleDownload(event, payload));
   } else if (type === "SYNC_STATE") {
-    handleStateSync(event, payload);
+    event.waitUntil(handleStateSync(event, payload));
   }
 });
 

@@ -14,9 +14,9 @@ import {
   getDirectoryHandle,
 } from "../services/database";
 import { WebSocketManager } from "../services/websocket";
-import { isBackgroundFetchSupported, startBackgroundFetch } from "../utils/backgroundFetch";
 
 const MAX_BATCH_SIZE = 520 * 1024 * 1024; // 520MB
+const ROUND_ROBIN_BATCH_COUNT = 5;
 const WEBSOCKET_URL = "ws://localhost:3000";
 const WEBSOCKET_RECONNECT_OPTIONS = {
   maxAttempts: 3,
@@ -41,11 +41,12 @@ function mergeByKey(existingItems, newItems, key) {
 }
 
 /** Selects items from a queue up to a total size budget (bytes). */
-function selectBatchWithinSizeLimit(items, maxTotalSize, sizeKey = "size") {
+function selectBatchWithinSizeLimit(items, maxTotalSize, sizeKey = "size", maxCount = Infinity) {
   const batch = [];
   let totalSize = 0;
 
   for (const item of items) {
+    if (batch.length >= maxCount) break;
     const itemSize = item[sizeKey] || 0;
     if (totalSize + itemSize > maxTotalSize) break;
     batch.push(item);
@@ -106,6 +107,7 @@ function App() {
   const [isDownloading, setIsDownloading] = useState(false);
   const [isAutomaticDownload, setIsAutomaticDownload] = useState(false);
   const [downloadRetryCount, setDownloadRetryCount] = useState(new Map());
+  const [currentDownloadBatch, setCurrentDownloadBatch] = useState([]);
 
   const swRef = useRef(null);
   const wsManagerRef = useRef(null);
@@ -116,15 +118,32 @@ function App() {
   const retryCountRef = useRef(new Map());
   const manualUploadRequestedRef = useRef(false);
   const currentBatchRef = useRef([]);
+  const downloadQueueRef = useRef([]);
+  const downloadRetryCountRef = useRef(new Map());
+  const currentDownloadBatchRef = useRef([]);
+  const isAutomaticDownloadRef = useRef(false);
+  const isAutomaticUploadRef = useRef(false);
+  const inFlightRef = useRef(null);
+  const nextTurnRef = useRef("download");
+  const runNextTurnRef = useRef(null);
 
   // ---- Monitoring start-up helper (shared by mount-resume and select-folder) ----
   const beginMonitoring = async (dirHandle) => {
     directoryHandleRef.current = dirHandle;
 
     const stopMonitoring = await startMonitoring(dirHandle, (changes) => {
-      setPendingFiles((prev) =>
-        mergeByKey(prev, changes.added.map((f) => ({ ...f, size: f.file.size })), "path")
-      );
+      // Merge BOTH added and modified files. A file first seen mid-write can
+      // be added at 0 bytes (stale File snapshot); when the write finishes,
+      // the monitor reports it as `modified` with a fresh File/size. We must
+      // merge those too, otherwise the entry keeps its stale 0-byte size
+      // forever and the 0-byte upload filter skips it on every turn (the
+      // file would sit in the queue and never upload).
+      const changedFiles = [...changes.added, ...changes.modified].map((f) => ({
+        ...f,
+        size: f.file.size,
+      }));
+      if (changedFiles.length === 0) return;
+      setPendingFiles((prev) => mergeByKey(prev, changedFiles, "path"));
     });
 
     setStopMonitoringFn(() => stopMonitoring);
@@ -207,6 +226,22 @@ function App() {
   }, [retryCount]);
 
   useEffect(() => {
+    downloadQueueRef.current = downloadQueue;
+  }, [downloadQueue]);
+
+  useEffect(() => {
+    downloadRetryCountRef.current = downloadRetryCount;
+  }, [downloadRetryCount]);
+
+  useEffect(() => {
+    isAutomaticDownloadRef.current = isAutomaticDownload;
+  }, [isAutomaticDownload]);
+
+  useEffect(() => {
+    isAutomaticUploadRef.current = isAutomaticUpload;
+  }, [isAutomaticUpload]);
+
+  useEffect(() => {
     if (!dbInitializedRef.current) return;
 
     saveStateToIndexedDB({
@@ -278,6 +313,17 @@ function App() {
       setRetryCount(nextRetryCount);
       setIsUploading(false);
 
+      const bothEnabled =
+        isAutomaticDownloadRef.current && isAutomaticUploadRef.current;
+
+      if (bothEnabled) {
+        // Round-robin: hand control to the next download turn.
+        advanceRoundRobin("upload");
+        return;
+      }
+
+      // ---- existing single-mode continuation (UNCHANGED) ----
+      inFlightRef.current = null;
       const shouldContinueUpload =
         manualUploadRequestedRef.current || isAutomaticUpload;
 
@@ -301,16 +347,66 @@ function App() {
       });
     };
 
-    const handleDownloadBatchComplete = (message) => {
+    const handleDownloadBatchComplete = async (message) => {
       console.log("[SW Handler] Download batch complete -", message);
+
+      // Persist each successfully-downloaded blob to the user-selected
+      // staging directory before removing it from the queue.
+      const directoryHandle = directoryHandleRef.current;
+      if (!directoryHandle) {
+        console.error(
+          "[App] No staging directory handle available - cannot write downloaded files to disk"
+        );
+      } else {
+        for (const file of message.downloadedFiles) {
+          if (!file.blob) {
+            console.error(
+              `[App] Downloaded file ${file.name} has no blob - skipping write to disk`
+            );
+            continue;
+          }
+          try {
+            await writeBlobToDirectory(directoryHandle, file.name, file.blob);
+          } catch (error) {
+            console.error(`[App] Failed to write downloaded file ${file.name} to disk:`, error);
+          }
+        }
+      }
+
       const downloadedNames = message.downloadedFiles.map((f) => f.name);
-      setDownloadQueue((prev) =>
-        prev.filter((f) => !downloadedNames.includes(f.name))
+      const remainingDownloads = downloadQueueRef.current.filter(
+        (f) => !downloadedNames.includes(f.name)
       );
-      setDownloadRetryCount(
-        new Map(Object.entries(message.downloadRetryCount || {}))
+
+      downloadQueueRef.current = remainingDownloads;
+      setDownloadQueue(remainingDownloads);
+
+      const nextDownloadRetryCount = new Map(
+        Object.entries(message.downloadRetryCount || {})
       );
-      setIsDownloading(false);
+      downloadRetryCountRef.current = nextDownloadRetryCount;
+      setDownloadRetryCount(nextDownloadRetryCount);
+
+      // The batch that was in flight is now resolved; clear it.
+      currentDownloadBatchRef.current = [];
+      setCurrentDownloadBatch([]);
+
+      const bothEnabled =
+        isAutomaticDownloadRef.current && isAutomaticUploadRef.current;
+
+      if (bothEnabled) {
+        // Round-robin: hand control to the upload turn.
+        advanceRoundRobin("download");
+        return;
+      }
+
+      // ---- existing single-mode continuation (UNCHANGED) ----
+      inFlightRef.current = null;
+      if (remainingDownloads.length > 0 && isAutomaticDownloadRef.current) {
+        downloadNextBatch();
+      } else {
+        setIsDownloading(false);
+      }
     };
 
     const SW_MESSAGE_HANDLERS = {
@@ -423,61 +519,93 @@ function App() {
   }, [isAutomaticDownload, folderName]);
 
   // ---- Downloading ----
-  const downloadViaBackgroundFetch = async () => {
-    if (!isBackgroundFetchSupported()) {
-      console.log("Background Fetch not supported, falling back to Service Worker");
+  //
+  // NOTE: Downloads must flow through the Service Worker path, NOT the
+  // Background Fetch API. Background Fetch hands the download off to the
+  // browser's own download manager, which saves files into the browser's
+  // download folder and CANNOT write into the user-selected staging
+  // directory (a FileSystemDirectoryHandle). It also never relays the
+  // fetched blob back to the app, so writeBlobToDirectory would never run
+  // and the queue would never drain. The Service Worker path fetches each
+  // blob and posts it back via DOWNLOAD_BATCH_COMPLETE, where the app then
+  // persists it to the staging folder. See the source -> staging flow in
+  // the download-link-file-not-found-fix spec.
+  const downloadViaServiceWorker = (batch) => {
+    if (!swRef.current?.active) {
+      console.error("[App] Service Worker not active, cannot download");
       return false;
     }
-
-    try {
-      const requests = downloadQueue.map((file) => new Request(file.downloadLink));
-      await startBackgroundFetch("downloads-batch", requests, {
-        title: "Downloading files",
-      });
-      return true;
-    } catch (error) {
-      console.error("Background Fetch failed:", error);
-      return false;
-    }
-  };
-
-  const downloadViaServiceWorker = () => {
-    if (!swRef.current) return;
-    postToServiceWorker(swRef.current, "DOWNLOAD_FILES", {
-      downloadQueue,
-      downloadRetryCount: Object.fromEntries(downloadRetryCount),
+    return postToServiceWorker(swRef.current, "DOWNLOAD_FILES", {
+      downloadQueue: batch,
+      downloadRetryCount: Object.fromEntries(downloadRetryCountRef.current),
     });
   };
 
-  // Auto-download effect (Background Fetch, falling back to Service Worker)
+  /** Sends the next size-bounded batch (within MAX_BATCH_SIZE) of downloadQueue items to the Service Worker / Background Fetch. */
+  const downloadNextBatch = ({ maxCount = Infinity } = {}) => {
+    // Guard: never send a new batch while one is already in flight.
+    if (currentDownloadBatchRef.current.length > 0) {
+      return;
+    }
+
+    const batch = selectBatchWithinSizeLimit(
+      downloadQueueRef.current,
+      MAX_BATCH_SIZE,
+      "fileSize",
+      maxCount
+    );
+
+    if (batch.length === 0) {
+      setIsDownloading(false);
+      return;
+    }
+
+    const sent = downloadViaServiceWorker(batch);
+
+    if (!sent) {
+      // Service Worker wasn't ready; leave the queue intact and reset so a
+      // later change (or the SW becoming ready) can retry this same batch.
+      currentDownloadBatchRef.current = [];
+      setCurrentDownloadBatch([]);
+      setIsDownloading(false);
+      return;
+    }
+
+    currentDownloadBatchRef.current = batch;
+    setCurrentDownloadBatch(batch);
+  };
+
+  // Auto-download effect (routes through the Service Worker so blobs can be
+  // persisted into the staging folder).
   useEffect(() => {
+    if (isAutomaticDownload && isAutomaticUpload) return; // scheduler owns the loop
     if (!isAutomaticDownload || !downloadQueue.length || isDownloading) return;
 
-    const performDownload = async () => {
-      setIsDownloading(true);
-      const bgFetchSucceeded = await downloadViaBackgroundFetch();
-      if (!bgFetchSucceeded) {
-        downloadViaServiceWorker();
-      }
-    };
-
-    performDownload();
-  }, [isAutomaticDownload, downloadQueue, isDownloading, downloadRetryCount]);
+    setIsDownloading(true);
+    downloadNextBatch();
+  }, [isAutomaticDownload, isAutomaticUpload, downloadQueue, isDownloading, downloadRetryCount]);
 
   // ---- Uploading ----
 
   /** Sends the next batch of pending files (within MAX_BATCH_SIZE) to the Service Worker. */
-  const uploadNextBatch = () => {
+  const uploadNextBatch = ({ maxCount = Infinity } = {}) => {
     // Guard: never send a new batch while one is already in flight.
     if (currentBatchRef.current.length > 0) {
       return;
     }
 
-    const currentPendingFiles = pendingFilesRef.current;
+    // Requirement 5: evaluate LIVE size at batch-build time; skip 0-byte
+    // files (still being written) but keep them in pendingFiles for later
+    // turns. We filter only a local candidate array here; we never mutate
+    // pendingFilesRef.current or call setPendingFiles.
+    const eligible = pendingFilesRef.current.filter(
+      (f) => (f.file?.size ?? f.size) > 0
+    );
     const batch = selectBatchWithinSizeLimit(
-      currentPendingFiles,
+      eligible,
       MAX_BATCH_SIZE,
-      "size"
+      "size",
+      maxCount
     );
 
     if (batch.length === 0) {
@@ -524,11 +652,90 @@ function App() {
 
   // Auto-upload effect
   useEffect(() => {
+    if (isAutomaticDownload && isAutomaticUpload) return; // scheduler owns the loop
     if (!isAutomaticUpload || !pendingFiles.length || isUploading) return;
 
     setIsUploading(true);
     uploadNextBatch();
-  }, [isAutomaticUpload, pendingFiles, isUploading, retryCount]);
+  }, [isAutomaticDownload, isAutomaticUpload, pendingFiles, isUploading, retryCount]);
+
+  // ---- Round-robin coordination (only active when BOTH modes enabled) ----
+
+  const hasDownloadWork = () => downloadQueueRef.current.length > 0;
+
+  const hasUploadWork = () =>
+    pendingFilesRef.current.some((f) => (f.file?.size ?? f.size) > 0);
+
+  const runNextTurn = (isEmptyTurnRetry = false) => {
+    const bothEnabled =
+      isAutomaticDownloadRef.current && isAutomaticUploadRef.current;
+    if (!bothEnabled) return; // only drives the loop in both-enabled mode
+
+    if (inFlightRef.current !== null) return; // mutual exclusion (Req 4)
+
+    const downloadWork = hasDownloadWork();
+    const uploadWork = hasUploadWork();
+
+    if (!downloadWork && !uploadWork) {
+      // Both idle: stop cleanly. New work re-enters via the driving effect
+      // (it re-fires when pendingFiles / downloadQueue change). Clear the
+      // lock defensively so a later resume can never find it stuck non-null.
+      inFlightRef.current = null;
+      setIsDownloading(false);
+      setIsUploading(false);
+      return;
+    }
+
+    // Pick whose turn it is; flip if that side has no work (Req 6.1/6.2).
+    let side = nextTurnRef.current;
+    if (side === "download" && !downloadWork) side = "upload";
+    else if (side === "upload" && !uploadWork) side = "download";
+
+    if (side === "download") {
+      inFlightRef.current = "download"; // acquire lock (Req 4.5)
+      setIsDownloading(true);
+      downloadNextBatch({ maxCount: ROUND_ROBIN_BATCH_COUNT });
+      // Empty-turn-at-dispatch safeguard: if no batch was armed (race: work
+      // drained, or dispatch could not proceed), release the lock, flip, and
+      // retry the other side once. The `isEmptyTurnRetry` flag bounds this to
+      // a single flip so it can never ping-pong (Req 6.4, edge cases 3/8).
+      if (currentDownloadBatchRef.current.length === 0) {
+        inFlightRef.current = null;
+        nextTurnRef.current = "upload";
+        if (!isEmptyTurnRetry) runNextTurn(true);
+      }
+    } else {
+      inFlightRef.current = "upload"; // acquire lock
+      setIsUploading(true);
+      uploadNextBatch({ maxCount: ROUND_ROBIN_BATCH_COUNT });
+      if (currentBatchRef.current.length === 0) {
+        inFlightRef.current = null;
+        nextTurnRef.current = "download";
+        if (!isEmptyTurnRetry) runNextTurn(true);
+      }
+    }
+  };
+
+  const advanceRoundRobin = (completedSide) => {
+    inFlightRef.current = null; // release lock (Req 4.5)
+    nextTurnRef.current = completedSide === "download" ? "upload" : "download";
+    runNextTurnRef.current?.();
+  };
+
+  // Keep runNextTurnRef pointing at the latest scheduler so the []-deps
+  // completion handlers reach the current closure without a render-time ref
+  // write. Runs after every render (no dependency array).
+  useEffect(() => {
+    runNextTurnRef.current = runNextTurn;
+  });
+
+  // Coordinated driving effect: seeds/resumes the loop when both modes are
+  // enabled and re-fires as either queue changes. Guards inside runNextTurn
+  // prevent overlap and busy-looping.
+  useEffect(() => {
+    if (!(isAutomaticDownload && isAutomaticUpload)) return;
+    runNextTurn();
+  }, [isAutomaticDownload, isAutomaticUpload, pendingFiles, downloadQueue]);
 
   const handleBulkUpload = async () => {
     if (!swRef.current?.active) {
