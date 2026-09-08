@@ -772,149 +772,223 @@ function App() {
 
   const nextBatch = computeNextBatch(pendingFiles, currentBatch, MAX_BATCH_SIZE);
 
+  const statusLabel = isMonitoring
+    ? "Monitoring"
+    : needsReconfirmation
+    ? "Needs Reconfirmation"
+    : "Stopped";
+  const statusKey = isMonitoring
+    ? "active"
+    : needsReconfirmation
+    ? "warning"
+    : "idle";
+
   return (
-    <div className="container">
-      <h1>Directory Monitor POC</h1>
-
-      {isMonitoring ? (
-        <button onClick={handleStopMonitoring}>Stop Monitoring</button>
-      ) : needsReconfirmation ? (
-        <button onClick={handleResumeMonitoring}>Resume Monitoring</button>
-      ) : (
-        <button onClick={handleSelectFolder}>Select Folder</button>
-      )}
-
-      <button
-        onClick={handleBulkUpload}
-        disabled={!isMonitoring || pendingFiles.length === 0 || isUploading || isAutomaticUpload}
-      >
-        {isUploading ? "Uploading..." : `Batch Upload (${pendingFiles.length})`}
-      </button>
-
-      <button
-        onClick={handleClearUploadQueue}
-        disabled={pendingFiles.length === 0}
-        className="clear-btn"
-      >
-        Clear Upload Queue
-      </button>
-
-      <button onClick={() => setIsAutomaticUpload(!isAutomaticUpload)} disabled={!isMonitoring}>
-        {isAutomaticUpload ? "Disable Auto Upload" : "Enable Auto Upload"}
-      </button>
-
-      <button onClick={() => setIsAutomaticDownload(!isAutomaticDownload)} disabled={!isMonitoring}>
-        {isAutomaticDownload ? "Disable Auto Download" : "Enable Auto Download"}
-      </button>
-
-      <button
-        onClick={handleClearDownloadQueue}
-        disabled={downloadQueue.length === 0}
-        className="clear-btn"
-      >
-        Clear Download Queue
-      </button>
-
-      {folderName && (
-        <div className="status">
-          <strong>Folder:</strong> {folderName}
-          <br />
-          <strong>Status:</strong>{" "}
-          {isMonitoring
-            ? "Monitoring"
-            : needsReconfirmation
-            ? "Needs Reconfirmation"
-            : "Stopped"}
+    <div className="app">
+      <header className="app-header">
+        <div className="app-header__title">
+          <span className="app-logo" aria-hidden="true">◈</span>
+          <div>
+            <h1>Directory Monitor POC</h1>
+            <p className="app-header__subtitle">Real-time file sync</p>
+          </div>
         </div>
-      )}
-
-      <div className="changes">
-        <h2>Download Queue</h2>
-
-        {downloadQueue.length === 0 ? (
-          <p>No files waiting for download.</p>
-        ) : (
-          <div className="change-card">
-            <ul>
-              {downloadQueue.map((file, index) => (
-                <li key={file.name || index}>
-                  {file.name} ({(file.fileSize / 1024).toFixed(2)} KB)
-                </li>
-              ))}
-            </ul>
+        {folderName && (
+          <div className="status-pill" data-status={statusKey}>
+            <span className="status-pill__dot" aria-hidden="true" />
+            <span className="status-pill__text">
+              {statusLabel}
+              <span className="status-pill__folder">· {folderName}</span>
+            </span>
           </div>
         )}
-      </div>
+      </header>
 
-      <div className="changes">
-        <h2>Upload Queue</h2>
-
-        <div className="changes">
-          <h3>Current Batch</h3>
-
-          {currentBatch.length === 0 ? (
-            <p>No files are currently uploading.</p>
+      <section className="toolbar" aria-label="Actions">
+        <div className="toolbar__group">
+          {isMonitoring ? (
+            <button className="btn btn--danger" onClick={handleStopMonitoring}>
+              Stop Monitoring
+            </button>
+          ) : needsReconfirmation ? (
+            <button className="btn btn--primary" onClick={handleResumeMonitoring}>
+              Resume Monitoring
+            </button>
           ) : (
-            <div className="change-card">
-              <ul>
-                {currentBatch.map((file) => {
-                  const progress =
-                    uploadProgress.get(file.path) || {
-                      bytesTransferred: 0,
-                      totalBytes: file.size,
-                    };
-                  const percent = computeUploadPercent(
-                    progress.bytesTransferred,
-                    progress.totalBytes
-                  );
-                  return (
-                    <li key={file.path}>
-                      {file.path}
-                      <progress
-                        className="progress-bar"
-                        value={percent}
-                        max={100}
-                        aria-label={`${percent}% uploaded`}
-                      >
-                        {percent}%
-                      </progress>{" "}
-                      {percent}%
+            <button className="btn btn--primary" onClick={handleSelectFolder}>
+              Select Folder
+            </button>
+          )}
+        </div>
+
+        <div className="toolbar__divider" aria-hidden="true" />
+
+        <div className="toolbar__group">
+          <button
+            className="btn btn--primary"
+            onClick={handleBulkUpload}
+            disabled={!isMonitoring || pendingFiles.length === 0 || isUploading || isAutomaticUpload}
+          >
+            {isUploading ? "Uploading…" : `Batch Upload (${pendingFiles.length})`}
+          </button>
+          <button
+            className={`btn ${isAutomaticUpload ? "btn--toggle-on" : "btn--ghost"}`}
+            onClick={() => setIsAutomaticUpload(!isAutomaticUpload)}
+            disabled={!isMonitoring}
+            aria-pressed={isAutomaticUpload}
+          >
+            {isAutomaticUpload ? "Auto Upload: On" : "Auto Upload: Off"}
+          </button>
+          <button
+            className={`btn ${isAutomaticDownload ? "btn--toggle-on" : "btn--ghost"}`}
+            onClick={() => setIsAutomaticDownload(!isAutomaticDownload)}
+            disabled={!isMonitoring}
+            aria-pressed={isAutomaticDownload}
+          >
+            {isAutomaticDownload ? "Auto Download: On" : "Auto Download: Off"}
+          </button>
+        </div>
+      </section>
+
+      <div className="queues-row">
+        <section className="panel panel--download">
+          <header className="panel__header">
+            <h2 className="panel__title">Download Queue</h2>
+            <div className="panel__header-actions">
+              <span className="badge">{downloadQueue.length}</span>
+              <button
+                className="btn btn--sm btn--ghost-danger"
+                onClick={handleClearDownloadQueue}
+                disabled={downloadQueue.length === 0}
+              >
+                Clear
+              </button>
+            </div>
+          </header>
+
+          <div className="panel__body">
+            {downloadQueue.length === 0 ? (
+              <div className="empty-state">No files waiting for download.</div>
+            ) : (
+              <ul className="file-list">
+                {downloadQueue.map((file, index) => (
+                  <li className="file-row" key={file.name || index}>
+                    <span className="file-row__name" title={file.name}>
+                      {file.name}
+                    </span>
+                    <span className="file-row__meta">
+                      {(file.fileSize / 1024).toFixed(2)} KB
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+
+        <section className="panel panel--upload">
+          <header className="panel__header">
+            <h2 className="panel__title">Upload Queue</h2>
+            <div className="panel__header-actions">
+              <span className="badge">{pendingFiles.length}</span>
+              <button
+                className="btn btn--sm btn--ghost-danger"
+                onClick={handleClearUploadQueue}
+                disabled={pendingFiles.length === 0}
+              >
+                Clear
+              </button>
+            </div>
+          </header>
+
+          <div className="panel__body">
+            <div className="subsection">
+              <h3 className="subsection__title">
+                Current Batch
+                {currentBatch.length > 0 && (
+                  <span className="badge badge--soft">{currentBatch.length}</span>
+                )}
+              </h3>
+              {currentBatch.length === 0 ? (
+                <div className="empty-state">No files are currently uploading.</div>
+              ) : (
+                <ul className="file-list">
+                  {currentBatch.map((file) => {
+                    const progress =
+                      uploadProgress.get(file.path) || {
+                        bytesTransferred: 0,
+                        totalBytes: file.size,
+                      };
+                    const percent = computeUploadPercent(
+                      progress.bytesTransferred,
+                      progress.totalBytes
+                    );
+                    return (
+                      <li className="file-row file-row--progress" key={file.path}>
+                        <span className="file-row__name" title={file.path}>
+                          {file.path}
+                        </span>
+                        <div className="file-row__progress">
+                          <progress
+                            className="progress-bar"
+                            value={percent}
+                            max={100}
+                            aria-label={`${percent}% uploaded`}
+                          >
+                            {percent}%
+                          </progress>
+                          <span className="file-row__percent">{percent}%</span>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+
+            <div className="subsection">
+              <h3 className="subsection__title">
+                Next in Queue
+                {nextBatch.length > 0 && (
+                  <span className="badge badge--soft">{nextBatch.length}</span>
+                )}
+              </h3>
+              {nextBatch.length === 0 ? (
+                <div className="empty-state">No files are queued for the next batch.</div>
+              ) : (
+                <ul className="file-list">
+                  {nextBatch.map((file) => (
+                    <li className="file-row" key={file.path}>
+                      <span className="file-row__name" title={file.path}>
+                        {file.path}
+                      </span>
                     </li>
-                  );
-                })}
-              </ul>
+                  ))}
+                </ul>
+              )}
             </div>
-          )}
-        </div>
 
-        <div className="changes">
-          <h3>Next Batch</h3>
-
-          {nextBatch.length === 0 ? (
-            <p>No files are queued for the next batch.</p>
-          ) : (
-            <div className="change-card">
-              <ul>
-                {nextBatch.map((file) => (
-                  <li key={file.path}>{file.path}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
-
-        {permanentlyFailedPaths.size > 0 && (
-          <div className="changes">
-            <h3>Permanently Failed</h3>
-            <div className="change-card">
-              <ul>
-                {Array.from(permanentlyFailedPaths).map((path) => (
-                  <li key={path}>{path}</li>
-                ))}
-              </ul>
-            </div>
+            {permanentlyFailedPaths.size > 0 && (
+              <div className="subsection">
+                <h3 className="subsection__title subsection__title--danger">
+                  Permanently Failed
+                  <span className="badge badge--danger">
+                    {permanentlyFailedPaths.size}
+                  </span>
+                </h3>
+                <ul className="file-list">
+                  {Array.from(permanentlyFailedPaths).map((path) => (
+                    <li className="file-row file-row--failed" key={path}>
+                      <span className="file-row__name" title={path}>
+                        {path}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
-        )}
+        </section>
       </div>
     </div>
   );

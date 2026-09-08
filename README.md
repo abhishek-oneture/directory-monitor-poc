@@ -68,10 +68,8 @@ directory-monitor-poc/
 │   ├── services/
 │   │   ├── database.js
 │   │   ├── filesystem.js
-│   │   ├── websocket.js
-│   │   └── api.js
+│   │   └── websocket.js
 │   ├── utils/
-│   │   ├── backgroundFetch.js
 │   │   └── monitor.js
 │   ├── index.css
 │   ├── main.jsx
@@ -205,10 +203,7 @@ This acts as the staging layer for downloads: destination files become queue ite
 
 ### 3) Background download handling
 
-The app can download files using either:
-
-- Background Fetch API when supported
-- a fallback Service Worker-driven download flow
+The app downloads files through a Service Worker-driven flow: the app posts a `DOWNLOAD_FILES` message with the current batch to the active Service Worker, which fetches each file and reports progress/completion back to the UI.
 
 The download logic is intentionally decoupled from UI rendering so users can continue working while file retrieval continues in the background.
 

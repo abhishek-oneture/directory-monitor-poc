@@ -1,6 +1,6 @@
 # API Integration Guide
 
-This document describes the actual API contracts used by the current version of the project. It reflects the current backend implementation in [backend/server.js](backend/server.js), [backend/routes/upload.js](backend/routes/upload.js), [backend/routes/download.js](backend/routes/download.js), and the frontend helpers in [src/services/api.js](src/services/api.js).
+This document describes the actual API contracts used by the current version of the project. It reflects the current backend implementation in [backend/server.js](backend/server.js), [backend/routes/upload.js](backend/routes/upload.js), [backend/routes/download.js](backend/routes/download.js), and the browser-side upload/download logic in the Service Worker at [public/sw.js](public/sw.js).
 
 ---
 
@@ -36,18 +36,7 @@ export const API_CONFIG = {
 };
 ```
 
-The frontend helper config is in [src/services/api.js](src/services/api.js):
-
-```js
-export const API_CONFIG = {
-  UPLOAD_ENDPOINT: "http://localhost:3000/api/upload_to_destination",
-  DOWNLOAD_ENDPOINT: "http://localhost:3000/api/download_to_staging",
-  HEALTH_CHECK_ENDPOINT: "http://localhost:3000/api/health",
-  REQUEST_TIMEOUT: 30000,
-  MAX_RETRIES: 5,
-  RETRY_DELAY: 1000,
-};
-```
+The frontend does not maintain a separate API config module. The browser talks to the backend directly from the Service Worker at [public/sw.js](public/sw.js), which posts uploads to `http://localhost:3000/api/upload_to_destination` and fetches downloads from the `downloadLink` URLs supplied by the backend file list. Endpoint URLs and retry behavior live in the Service Worker and in [src/components/App.jsx](src/components/App.jsx).
 
 ---
 
@@ -216,25 +205,23 @@ This is how the app learns which files are currently available for download.
 
 ## Frontend upload flow
 
-The main upload helper is in [src/services/api.js](src/services/api.js):
+Uploads run inside the Service Worker at [public/sw.js](public/sw.js). The React app posts an `UPLOAD_FILES` message with the batch and retry metadata, and the Service Worker uploads each file with `fetch()`:
 
 ```js
-export async function uploadFile(file, filePath) {
-  const formData = new FormData();
-  formData.append("file", file);
-  formData.append("filePath", filePath);
-  formData.append("fileName", file.name);
-  formData.append("fileSize", file.size);
-  formData.append("lastModified", file.lastModified);
+const formData = new FormData();
+formData.append("file", file);
+formData.append("filePath", filePath);
+formData.append("fileName", file.name);
+formData.append("fileSize", file.size);
+formData.append("lastModified", file.lastModified);
 
-  const response = await fetch("http://localhost:3000/api/upload_to_destination", {
-    method: "POST",
-    body: formData,
-  });
-}
+const response = await fetch("http://localhost:3000/api/upload_to_destination", {
+  method: "POST",
+  body: formData,
+});
 ```
 
-This is the actual upload path used by the Service Worker background upload flow.
+Running the upload in the Service Worker keeps the transfer off the main UI thread.
 
 ---
 
