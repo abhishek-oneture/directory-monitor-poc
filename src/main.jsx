@@ -2,6 +2,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './components/App.jsx'
+import { ThemeProvider } from './contexts/ThemeProvider.jsx'
 
 // Register Service Worker with automatic updates
 if ('serviceWorker' in navigator) {
@@ -45,6 +46,8 @@ if ('serviceWorker' in navigator) {
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
-    <App />
+    <ThemeProvider>
+      <App />
+    </ThemeProvider>
   </StrictMode>,
 )

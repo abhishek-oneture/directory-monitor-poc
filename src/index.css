@@ -16,6 +16,9 @@
   --color-bg: #f1f5f9;
   --color-surface: #ffffff;
   --color-surface-muted: #f8fafc;
+  --color-surface-hover: #ffffff;
+  --color-toggle-hover: #dbeafe;
+  --color-danger-border: #fecaca;
   --color-border: #e2e8f0;
   --color-border-strong: #cbd5e1;
 
@@ -49,6 +52,38 @@
   --font-mono: "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
 }
 
+/* ------------------------------------------------------------
+   Dark theme — overrides only the color tokens. Everything else
+   (spacing, radius, typography) is inherited from :root.
+   ------------------------------------------------------------ */
+[data-theme="dark"] {
+  --color-primary: #3b82f6;
+  --color-primary-hover: #60a5fa;
+  --color-primary-soft: #1e293b;
+  --color-danger: #f87171;
+  --color-danger-hover: #fca5a5;
+  --color-danger-soft: #2a1616;
+  --color-success: #4ade80;
+  --color-warning: #fbbf24;
+
+  --color-bg: #0b1120;
+  --color-surface: #111827;
+  --color-surface-muted: #1a2332;
+  --color-surface-hover: #1f2a3c;
+  --color-toggle-hover: #1e3a5f;
+  --color-danger-border: #5a2a2a;
+  --color-border: #263041;
+  --color-border-strong: #364256;
+
+  --color-text: #e5e9f0;
+  --color-text-muted: #94a3b8;
+  --color-text-subtle: #64748b;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+
 /* ============================================================
    Base
    ============================================================ */
@@ -63,6 +98,7 @@ body {
   color: var(--color-text);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  transition: background 0.2s ease, color 0.2s ease;
 }
 
 h1,
@@ -118,6 +154,42 @@ h3 {
   margin: 2px 0 0;
   font-size: 13px;
   color: var(--color-text-muted);
+}
+
+.app-header__right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+/* Theme toggle */
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 8px 14px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+.theme-toggle:hover {
+  background: var(--color-surface-muted);
+  border-color: var(--color-text-subtle);
+}
+.theme-toggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.35);
+}
+.theme-toggle__icon {
+  font-size: 15px;
+  line-height: 1;
 }
 
 /* Status pill */
@@ -255,7 +327,7 @@ h3 {
   color: var(--color-primary-hover);
 }
 .btn--toggle-on:hover:not(:disabled) {
-  background: #dbeafe;
+  background: var(--color-toggle-hover);
 }
 
 .btn--ghost-danger {
@@ -275,7 +347,20 @@ h3 {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: var(--space-5);
-  align-items: start;
+  align-items: stretch;
+}
+.queues-row + .queues-row {
+  margin-top: var(--space-5);
+}
+
+/* Make both cards in a row share the tallest card's height and let their
+   bodies grow to fill, so the two columns line up and don't leave a gap. */
+.queues-row .panel {
+  display: flex;
+  flex-direction: column;
+}
+.queues-row .panel__body {
+  flex: 1;
 }
 
 /* ============================================================
@@ -306,6 +391,13 @@ h3 {
 .panel--upload .panel__header {
   border-top: 3px solid var(--color-primary);
 }
+.panel--failed .panel__header {
+  border-top: 3px solid var(--color-danger);
+}
+
+.panel__title--danger {
+  color: var(--color-danger);
+}
 
 .panel__title {
   font-size: 15px;
@@ -315,12 +407,28 @@ h3 {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .panel__body {
   padding: var(--space-4);
+  min-height: 160px;
   max-height: 460px;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* A body whose only child is an empty-state should center that box in the
+   available space so whitespace is balanced above and below (no top-pinned
+   box with a big void beneath it). */
+.panel__body > .empty-state:only-child {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 /* ============================================================
@@ -354,10 +462,27 @@ h3 {
 /* ============================================================
    Subsections inside a panel
    ============================================================ */
+.subsection {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+/* The divider between stacked subsections. Uses padding (not margin) so it
+   plays nicely with the flex `gap` on the panel body. */
 .subsection + .subsection {
-  margin-top: var(--space-5);
   padding-top: var(--space-4);
   border-top: 1px dashed var(--color-border);
+}
+
+/* Empty-state inside a subsection fills the subsection and centers, so the
+   two boxes in the Upload card (Current Batch / Next in Queue) are uniform. */
+.subsection > .empty-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .subsection__title {
@@ -401,7 +526,7 @@ h3 {
 
 .file-row:hover {
   border-color: var(--color-border-strong);
-  background: #fff;
+  background: var(--color-surface-hover);
 }
 
 .file-row__name {
@@ -446,10 +571,39 @@ h3 {
 
 .file-row--failed {
   background: var(--color-danger-soft);
-  border-color: #fecaca;
+  border-color: var(--color-danger-border);
 }
 .file-row--failed .file-row__name {
   color: var(--color-danger-hover);
+}
+
+/* Failed section multi-select controls */
+.failed-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.failed-select-all input {
+  cursor: pointer;
+}
+
+.file-row__check {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+.file-row__check input {
+  cursor: pointer;
+}
+
+.btn--xs {
+  padding: 3px 8px;
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 /* Progress bar */

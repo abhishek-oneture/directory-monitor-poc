@@ -14,6 +14,7 @@ import {
   getDirectoryHandle,
 } from "../services/database";
 import { WebSocketManager } from "../services/websocket";
+import { useTheme } from "../contexts/theme-context.js";
 
 const MAX_BATCH_SIZE = 520 * 1024 * 1024; // 520MB
 const ROUND_ROBIN_BATCH_COUNT = 5;
@@ -89,6 +90,8 @@ function confirmThen(message, onConfirm) {
 }
 
 function App() {
+  const { isDark, toggleTheme } = useTheme();
+
   const [folderName, setFolderName] = useState("");
   const [isMonitoring, setIsMonitoring] = useState(false);
   const [needsReconfirmation, setNeedsReconfirmation] = useState(false);
@@ -101,13 +104,20 @@ function App() {
   const [uploadedFilesPaths, setUploadedFilesPaths] = useState(new Set());
   const [currentBatch, setCurrentBatch] = useState([]);
   const [uploadProgress, setUploadProgress] = useState(new Map());
-  const [permanentlyFailedPaths, setPermanentlyFailedPaths] = useState(new Set());
+  // Uploads that exhausted all retries. Keyed by path; value is the full file
+  // object so it can be re-queued via "Add to Next Queue".
+  const [failedUploads, setFailedUploads] = useState(new Map());
+  const [selectedFailedUploads, setSelectedFailedUploads] = useState(new Set());
 
   const [downloadQueue, setDownloadQueue] = useState([]);
   const [isDownloading, setIsDownloading] = useState(false);
   const [isAutomaticDownload, setIsAutomaticDownload] = useState(false);
   const [downloadRetryCount, setDownloadRetryCount] = useState(new Map());
   const [currentDownloadBatch, setCurrentDownloadBatch] = useState([]);
+  // Downloads that exhausted all retries. Keyed by name; value is the full
+  // file metadata so it can be re-queued via "Add to Next Queue".
+  const [failedDownloads, setFailedDownloads] = useState(new Map());
+  const [selectedFailedDownloads, setSelectedFailedDownloads] = useState(new Set());
 
   const swRef = useRef(null);
   const wsManagerRef = useRef(null);
@@ -298,10 +308,15 @@ function App() {
       pendingFilesRef.current = remainingFiles;
       setPendingFiles(remainingFiles);
 
-      if (permanentlyFailedFilePaths.length > 0) {
-        setPermanentlyFailedPaths(
-          (prev) => addToSet(prev, permanentlyFailedFilePaths)
-        );
+      const permanentlyFailedFiles = message.permanentlyFailedFiles || [];
+      if (permanentlyFailedFiles.length > 0) {
+        setFailedUploads((prev) => {
+          const next = new Map(prev);
+          for (const file of permanentlyFailedFiles) {
+            next.set(file.path, file);
+          }
+          return next;
+        });
       }
 
       // The batch that was in flight is now resolved; clear it.
@@ -374,12 +389,29 @@ function App() {
       }
 
       const downloadedNames = message.downloadedFiles.map((f) => f.name);
+      const permanentlyFailedDownloads = message.permanentlyFailedFiles || [];
+      const permanentlyFailedNames = permanentlyFailedDownloads.map((f) => f.name);
+
+      // Remove both successful and permanently-failed downloads from the
+      // queue. Permanently-failed downloads must not linger and keep retrying.
       const remainingDownloads = downloadQueueRef.current.filter(
-        (f) => !downloadedNames.includes(f.name)
+        (f) =>
+          !downloadedNames.includes(f.name) &&
+          !permanentlyFailedNames.includes(f.name)
       );
 
       downloadQueueRef.current = remainingDownloads;
       setDownloadQueue(remainingDownloads);
+
+      if (permanentlyFailedDownloads.length > 0) {
+        setFailedDownloads((prev) => {
+          const next = new Map(prev);
+          for (const file of permanentlyFailedDownloads) {
+            next.set(file.name, file);
+          }
+          return next;
+        });
+      }
 
       const nextDownloadRetryCount = new Map(
         Object.entries(message.downloadRetryCount || {})
@@ -759,7 +791,8 @@ function App() {
     confirmThen("Clear all pending uploads?", () => {
       setPendingFiles([]);
       setRetryCount(new Map());
-      setPermanentlyFailedPaths(new Set());
+      setFailedUploads(new Map());
+      setSelectedFailedUploads(new Set());
     });
   };
 
@@ -767,6 +800,114 @@ function App() {
     confirmThen("Clear all pending downloads?", () => {
       setDownloadQueue([]);
       setDownloadRetryCount(new Map());
+      setFailedDownloads(new Map());
+      setSelectedFailedDownloads(new Set());
+    });
+  };
+
+  // ---- Failed-item selection + re-queue handlers ----
+
+  /** Toggles a single failed-upload path in the multi-select set. */
+  const toggleFailedUploadSelection = (path) => {
+    setSelectedFailedUploads((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  /** Selects or clears all failed uploads at once. */
+  const toggleSelectAllFailedUploads = () => {
+    setSelectedFailedUploads((prev) =>
+      prev.size === failedUploads.size ? new Set() : new Set(failedUploads.keys())
+    );
+  };
+
+  /**
+   * Moves the given failed uploads back into the pending-files queue and
+   * resets their retry count so they get a fresh set of attempts.
+   */
+  const requeueFailedUploads = (paths) => {
+    if (paths.length === 0) return;
+
+    const filesToRequeue = paths
+      .map((path) => failedUploads.get(path))
+      .filter(Boolean);
+    if (filesToRequeue.length === 0) return;
+
+    setPendingFiles((prev) => mergeByKey(prev, filesToRequeue, "path"));
+
+    setRetryCount((prev) => {
+      const next = new Map(prev);
+      for (const path of paths) next.delete(path);
+      retryCountRef.current = next;
+      return next;
+    });
+
+    setFailedUploads((prev) => {
+      const next = new Map(prev);
+      for (const path of paths) next.delete(path);
+      return next;
+    });
+
+    setSelectedFailedUploads((prev) => {
+      const next = new Set(prev);
+      for (const path of paths) next.delete(path);
+      return next;
+    });
+  };
+
+  /** Toggles a single failed-download name in the multi-select set. */
+  const toggleFailedDownloadSelection = (name) => {
+    setSelectedFailedDownloads((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  /** Selects or clears all failed downloads at once. */
+  const toggleSelectAllFailedDownloads = () => {
+    setSelectedFailedDownloads((prev) =>
+      prev.size === failedDownloads.size
+        ? new Set()
+        : new Set(failedDownloads.keys())
+    );
+  };
+
+  /**
+   * Moves the given failed downloads back into the download queue and resets
+   * their retry count so they get a fresh set of attempts.
+   */
+  const requeueFailedDownloads = (names) => {
+    if (names.length === 0) return;
+
+    const filesToRequeue = names
+      .map((name) => failedDownloads.get(name))
+      .filter(Boolean);
+    if (filesToRequeue.length === 0) return;
+
+    setDownloadQueue((prev) => mergeByKey(prev, filesToRequeue, "name"));
+
+    setDownloadRetryCount((prev) => {
+      const next = new Map(prev);
+      for (const name of names) next.delete(name);
+      downloadRetryCountRef.current = next;
+      return next;
+    });
+
+    setFailedDownloads((prev) => {
+      const next = new Map(prev);
+      for (const name of names) next.delete(name);
+      return next;
+    });
+
+    setSelectedFailedDownloads((prev) => {
+      const next = new Set(prev);
+      for (const name of names) next.delete(name);
+      return next;
     });
   };
 
@@ -793,15 +934,29 @@ function App() {
             <p className="app-header__subtitle">Real-time file sync</p>
           </div>
         </div>
-        {folderName && (
-          <div className="status-pill" data-status={statusKey}>
-            <span className="status-pill__dot" aria-hidden="true" />
-            <span className="status-pill__text">
-              {statusLabel}
-              <span className="status-pill__folder">· {folderName}</span>
+        <div className="app-header__right">
+          {folderName && (
+            <div className="status-pill" data-status={statusKey}>
+              <span className="status-pill__dot" aria-hidden="true" />
+              <span className="status-pill__text">
+                {statusLabel}
+                <span className="status-pill__folder">· {folderName}</span>
+              </span>
+            </div>
+          )}
+          <button
+            className="theme-toggle"
+            onClick={toggleTheme}
+            aria-pressed={isDark}
+            aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+            title={isDark ? "Switch to light mode" : "Switch to dark mode"}
+          >
+            <span className="theme-toggle__icon" aria-hidden="true">
+              {isDark ? "☀" : "☾"}
             </span>
-          </div>
-        )}
+            <span className="theme-toggle__label">{isDark ? "Light" : "Dark"}</span>
+          </button>
+        </div>
       </header>
 
       <section className="toolbar" aria-label="Actions">
@@ -968,24 +1123,125 @@ function App() {
               )}
             </div>
 
-            {permanentlyFailedPaths.size > 0 && (
-              <div className="subsection">
-                <h3 className="subsection__title subsection__title--danger">
-                  Permanently Failed
-                  <span className="badge badge--danger">
-                    {permanentlyFailedPaths.size}
-                  </span>
-                </h3>
-                <ul className="file-list">
-                  {Array.from(permanentlyFailedPaths).map((path) => (
-                    <li className="file-row file-row--failed" key={path}>
-                      <span className="file-row__name" title={path}>
-                        {path}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
+          </div>
+        </section>
+      </div>
+
+      <div className="queues-row">
+        <section className="panel panel--failed">
+          <header className="panel__header">
+            <h2 className="panel__title panel__title--danger">Failed Downloads</h2>
+            <div className="panel__header-actions">
+              <span className="badge badge--danger">{failedDownloads.size}</span>
+              <label className="failed-select-all">
+                <input
+                  type="checkbox"
+                  checked={
+                    selectedFailedDownloads.size === failedDownloads.size &&
+                    failedDownloads.size > 0
+                  }
+                  onChange={toggleSelectAllFailedDownloads}
+                  disabled={failedDownloads.size === 0}
+                />
+                Select all
+              </label>
+              <button
+                className="btn btn--sm btn--primary"
+                onClick={() =>
+                  requeueFailedDownloads(Array.from(selectedFailedDownloads))
+                }
+                disabled={selectedFailedDownloads.size === 0}
+              >
+                Add to Next Queue ({selectedFailedDownloads.size})
+              </button>
+            </div>
+          </header>
+
+          <div className="panel__body">
+            {failedDownloads.size === 0 ? (
+              <div className="empty-state">No failed downloads.</div>
+            ) : (
+              <ul className="file-list">
+                {Array.from(failedDownloads.values()).map((file) => (
+                  <li className="file-row file-row--failed" key={file.name}>
+                    <label className="file-row__check">
+                      <input
+                        type="checkbox"
+                        checked={selectedFailedDownloads.has(file.name)}
+                        onChange={() => toggleFailedDownloadSelection(file.name)}
+                      />
+                    </label>
+                    <span className="file-row__name" title={file.name}>
+                      {file.name}
+                    </span>
+                    <button
+                      className="btn btn--xs btn--ghost"
+                      onClick={() => requeueFailedDownloads([file.name])}
+                    >
+                      Add to Next Queue
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+
+        <section className="panel panel--failed">
+          <header className="panel__header">
+            <h2 className="panel__title panel__title--danger">Failed Uploads</h2>
+            <div className="panel__header-actions">
+              <span className="badge badge--danger">{failedUploads.size}</span>
+              <label className="failed-select-all">
+                <input
+                  type="checkbox"
+                  checked={
+                    selectedFailedUploads.size === failedUploads.size &&
+                    failedUploads.size > 0
+                  }
+                  onChange={toggleSelectAllFailedUploads}
+                  disabled={failedUploads.size === 0}
+                />
+                Select all
+              </label>
+              <button
+                className="btn btn--sm btn--primary"
+                onClick={() =>
+                  requeueFailedUploads(Array.from(selectedFailedUploads))
+                }
+                disabled={selectedFailedUploads.size === 0}
+              >
+                Add to Next Queue ({selectedFailedUploads.size})
+              </button>
+            </div>
+          </header>
+
+          <div className="panel__body">
+            {failedUploads.size === 0 ? (
+              <div className="empty-state">No failed uploads.</div>
+            ) : (
+              <ul className="file-list">
+                {Array.from(failedUploads.values()).map((file) => (
+                  <li className="file-row file-row--failed" key={file.path}>
+                    <label className="file-row__check">
+                      <input
+                        type="checkbox"
+                        checked={selectedFailedUploads.has(file.path)}
+                        onChange={() => toggleFailedUploadSelection(file.path)}
+                      />
+                    </label>
+                    <span className="file-row__name" title={file.path}>
+                      {file.path}
+                    </span>
+                    <button
+                      className="btn btn--xs btn--ghost"
+                      onClick={() => requeueFailedUploads([file.path])}
+                    >
+                      Add to Next Queue
+                    </button>
+                  </li>
+                ))}
+              </ul>
             )}
           </div>
         </section>
