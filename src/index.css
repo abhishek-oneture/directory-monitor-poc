@@ -465,8 +465,18 @@ h3 {
 .subsection {
   display: flex;
   flex-direction: column;
-  flex: 1;
+  /* Size to content and let the panel body scroll. Do NOT force flex:1 here:
+     when a subsection is flex:1 with min-height:0 its file-list can overflow
+     the allocated box and overlap the next subsection. */
+  flex: 0 0 auto;
   min-height: 0;
+}
+
+/* Only stretch a subsection to fill space when it holds an empty-state, so the
+   two boxes in the Upload card stay uniform when empty. Subsections that hold
+   an actual file-list keep their natural height (see rule above). */
+.subsection:has(> .empty-state) {
+  flex: 1;
 }
 
 /* The divider between stacked subsections. Uses padding (not margin) so it

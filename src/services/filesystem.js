@@ -27,6 +27,38 @@ function isTransientFile(name) {
   return name.endsWith(".crswap");
 }
 
+/**
+ * Computes a SHA-256 hex digest of a file's bytes, used as a content
+ * signature for change detection. Returns null when hashing is unavailable
+ * (e.g. `crypto.subtle` missing, or a test fake that isn't a real File/Blob),
+ * in which case callers fall back to size/lastModified comparison.
+ * @param {File|Blob} file
+ * @returns {Promise<string|null>}
+ */
+export async function computeContentHash(file) {
+  try {
+    if (
+      typeof crypto === "undefined" ||
+      !crypto.subtle ||
+      typeof file?.arrayBuffer !== "function"
+    ) {
+      return null;
+    }
+
+    const buffer = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", buffer);
+    const bytes = new Uint8Array(digest);
+    let hex = "";
+    for (const b of bytes) {
+      hex += b.toString(16).padStart(2, "0");
+    }
+    return hex;
+  } catch (error) {
+    console.error("[FS] Failed to hash file for change detection:", error);
+    return null;
+  }
+}
+
 async function scanDirectory(dirHandle, currentPath, snapshot) {
   for await (const [name, handle] of dirHandle.entries()) {
     if (isTransientFile(name)) {
@@ -40,6 +72,9 @@ async function scanDirectory(dirHandle, currentPath, snapshot) {
     if (handle.kind === "file") {
       const file = await handle.getFile();
 
+      // Note: we deliberately do NOT hash file contents here. Hashing every
+      // file on every scan is expensive; the monitor hashes lazily and only
+      // for same-size files (see resolveAmbiguousByHash in utils/monitor.js).
       snapshot.set(fullPath, {
         name,
         path: fullPath,
