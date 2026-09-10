@@ -12,6 +12,12 @@ Destination directory -> backend file listing -> staging download queue -> brows
 
 ---
 
+## Quick run Guide
+1. Run `npm install` in the root of the folder.
+2. Change `DEFAULT_UPLOAD_DIR` and `DEFAULT_DOWNLOAD_SOURCE_DIR` in `backend/config.js` according to your preference.
+3. Run `npm run dev` and `npm run server` in the root of the folder, in separate terminals.
+
+
 ## High-level architecture
 
 The project is intentionally split into four concerns:

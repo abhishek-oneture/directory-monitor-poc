@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
+import { API_CONFIG } from '../config.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,8 +15,9 @@ const upload = multer({ storage: multer.memoryStorage() });
 // Store file metadata (for downloads)
 const fileStore = new Map();
 
-// DEFAULT C:\test_destination
-const DEFAULT_UPLOAD_DIR = "C:\\React Apps\\test_destination";
+// Destination directory is sourced from the central config so it can be
+// changed in one place (backend/config.js).
+const DEFAULT_UPLOAD_DIR = API_CONFIG.DEFAULT_UPLOAD_DIR;
 
 /**
  * POST /api/upload_to_destination
